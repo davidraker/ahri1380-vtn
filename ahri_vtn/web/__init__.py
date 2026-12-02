@@ -12,7 +12,7 @@ from .auth import Authenticator, make_auth_middleware, make_headers_middleware, 
 def setup_web(vtn) -> web.Application:
     from .api import setup_api
     from .ui import setup_ui
-    auth = Authenticator(vtn.config)
+    auth = Authenticator(vtn.config, revocation=getattr(vtn, "ui_revocation", None))
     vtn.auth = auth
     app = web.Application(client_max_size=vtn.config.limits.max_message_body_bytes, middlewares=[
         make_rate_limit_middleware(vtn.config.limits.requests_per_minute_per_ip),

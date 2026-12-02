@@ -151,7 +151,9 @@ class Api:
                               "certificates": [c.as_dict() for c in report.certificates] if report else [],
                               "cipher_suites": report.suites if report else [],
                               "missing_openadr_suites": report.missing_openadr_suites if report else [],
-                              "fingerprint_policy": self.vtn.config.tls.fingerprint_policy})
+                              "fingerprint_policy": self.vtn.config.tls.fingerprint_policy,
+                              "revocation": {"ven": [c.as_dict() for c in self.vtn.revocation.crls],
+                                             "operator": [c.as_dict() for c in self.vtn.ui_revocation.crls]}})
 
     async def presets(self, request):
         return json_response({pid: p.__dict__ for pid, p in spec.EVENT_PRESETS.items()})

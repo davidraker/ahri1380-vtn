@@ -2,7 +2,8 @@
 Command line entry point.
 
     ahri-vtn [run] [--config config.toml] [--port 443] ...     start the VTN (default command)
-    ahri-vtn certs quickstart|init-ca|vtn|ven|operator|bundle|fingerprint|show ...
+    ahri-vtn certs quickstart|init-ca|vtn|ven|operator|sign|revoke|unrevoke|crl|bundle|fingerprint|show ...
+    ahri-vtn ca-agent --dir certs --socket /run/ahri-vtn-ca/agent.sock   certificate agent for the UI
     ahri-vtn hash-password                                      PBKDF2 hash for [ui] basic_auth_password_hash
     ahri-vtn gen-token                                          random API token for the AHRI_VTN_API_TOKENS variable
     ahri-vtn tls-selfcheck [--config config.toml]               handshake with each OpenADR 2.0b default suite
@@ -18,7 +19,7 @@ import sys
 
 from .config import ConfigError, load_config
 
-SUBCOMMANDS = ("run", "certs", "hash-password", "gen-token", "tls-selfcheck")
+SUBCOMMANDS = ("run", "certs", "ca-agent", "hash-password", "gen-token", "tls-selfcheck")
 
 
 def _add_run_args(parser):
@@ -103,6 +104,18 @@ def cmd_certs(args) -> int:
             pki.ven(args.name, ecc=args.ecc, p12_password=args.p12_password, days=args.days)
         elif args.certs_cmd == "operator":
             pki.operator(args.name, p12_password=args.p12_password, days=args.days)
+        elif args.certs_cmd == "sign":
+            pki.sign(args.csr, kind=args.kind, name=args.name, days=args.days, force=args.force)
+        elif args.certs_cmd == "revoke":
+            if not any((args.name, args.cert, args.fingerprint, args.serial)):
+                print("certs revoke: give --name, --cert, --fingerprint, or --serial with --ca", file=sys.stderr)
+                return 2
+            pki.revoke(cert_path=args.cert, name=args.name, kind=args.kind, fingerprint=args.fingerprint,
+                       serial=args.serial, ca=args.ca, reason=args.reason)
+        elif args.certs_cmd == "unrevoke":
+            pki.unrevoke(serial=args.serial, ca=args.ca)
+        elif args.certs_cmd == "crl":
+            pki.crl(days=args.days)
         elif args.certs_cmd == "bundle":
             pki.bundle_add(args.pem)
         elif args.certs_cmd == "fingerprint":
@@ -118,11 +131,32 @@ def cmd_certs(args) -> int:
         elif args.certs_cmd == "quickstart":
             pki.quickstart(args.san, operator=args.operator, ven=args.ven, force=args.force)
         else:
-            print("certs: missing subcommand (init-ca, vtn, ven, operator, bundle, fingerprint, show, quickstart)",
+            print("certs: missing subcommand (init-ca, vtn, ven, operator, sign, revoke, unrevoke, crl, bundle, "
+                  "fingerprint, show, quickstart)",
                   file=sys.stderr)
             return 2
     except CertsError as err:
         print(err, file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_ca_agent(args) -> int:
+    from .ca_agent import CaAgent, Policy, parse_duration
+    from .certs import CertsError
+    logging.basicConfig(level=getattr(logging, (args.log_level or "INFO").upper(), logging.INFO),
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    try:
+        max_runtime = parse_duration(args.max_runtime)
+        policy = Policy(max_days=args.max_days, issue_per_hour=args.issue_per_hour,
+                        revoke_per_hour=args.revoke_per_hour,
+                        allow_operator_issuance=not args.no_operator_issuance,
+                        allow_generated_keys=not args.no_generated_keys)
+        agent = CaAgent(args.dir, policy, allowed_uids=set(args.allow_uid) | {0, os.getuid()} if args.allow_uid else None,
+                        allowed_gids=set(args.allow_gid) if args.allow_gid else None, max_runtime=max_runtime)
+        asyncio.run(agent.serve(args.socket))
+    except (CertsError, ValueError, OSError) as err:
+        print(f"ca-agent: {err}", file=sys.stderr)
         return 2
     return 0
 
@@ -159,6 +193,19 @@ def cmd_tls_selfcheck(args) -> int:
         extra = f"negotiated {r.negotiated} ({r.version})" if r.ok else (r.error or "")
         print(f"{status} {r.suite:45s} {extra}")
         ok = ok and r.ok
+    from .revocation import RevocationError, RevocationList
+    for label, files, trust in (("[tls]", config.tls.crl_files if config.tls.mode == "mutual" else [],
+                                 config.tls.client_ca_file),
+                                ("[ui]", config.ui.crl_files, config.ui.operator_ca_file)):
+        try:
+            for crl in RevocationList(files, trust, label).crls:
+                print(f"{'WARN' if crl.stale else 'OK  '} {label} CRL {crl.path}: {crl.entries} revoked, next update "
+                      f"{crl.next_update:%Y-%m-%d}" + (" (stale: re-sign with `ahri-vtn certs crl`)" if crl.stale else ""))
+        except (RevocationError, OSError) as err:
+            print(f"FAIL {err}")
+            return 2
+        if not files and (label == "[ui]" or config.tls.mode == "mutual"):
+            print(f"WARN {label} crl_files is empty: revoked certificates are not refused")
     if not ok:
         print("\nAt least one OpenADR 2.0b default cipher suite cannot be negotiated on this host. See the user "
               "guide section 'Guaranteeing the mandated cipher suites'.", file=sys.stderr)
@@ -191,6 +238,27 @@ def build_parser():
     p.add_argument("--name", required=True)
     p.add_argument("--p12-password", help="PKCS#12 import password (default: generated)")
     p.add_argument("--days", type=int, default=825)
+    p = csub.add_parser("sign", help="issue a VEN or operator certificate for a CSR (the key stays on the device)")
+    p.add_argument("--csr", required=True, help="certificate signing request, PEM or DER")
+    p.add_argument("--kind", choices=["ven", "operator"], default="ven",
+                   help="ven: signed by the lab CA (default); operator: signed by the operator CA")
+    p.add_argument("--name", help="file name ven-<name>.crt / operator-<name>.crt (default: the CSR's CN)")
+    p.add_argument("--days", type=int, default=825)
+    p.add_argument("--force", action="store_true", help="replace an existing certificate of that name")
+    from .certs import REASONS
+    p = csub.add_parser("revoke", help="revoke a lab-issued certificate (adds it to lab-ca.crl / operator-ca.crl)")
+    p.add_argument("--name", help="ven-<name>, operator-<name> or vtn-<name> certificate in the directory")
+    p.add_argument("--kind", choices=["ven", "operator", "vtn"], help="disambiguates --name")
+    p.add_argument("--cert", help="the certificate file (PEM)")
+    p.add_argument("--fingerprint", help="OpenADR or SHA-256 fingerprint of a certificate in the directory")
+    p.add_argument("--serial", help="hexadecimal serial number (when the certificate file is gone); needs --ca")
+    p.add_argument("--ca", choices=["lab", "operator"], help="issuing CA for --serial")
+    p.add_argument("--reason", choices=list(REASONS), default="unspecified")
+    p = csub.add_parser("unrevoke", help="remove a serial number from a CRL again (certificate-hold or a mistake)")
+    p.add_argument("--serial", required=True)
+    p.add_argument("--ca", choices=["lab", "operator"], required=True)
+    p = csub.add_parser("crl", help="create missing CRLs, re-sign existing ones and list their entries")
+    p.add_argument("--days", type=int, default=365, help="validity (next update) of the re-signed CRLs")
     p = csub.add_parser("bundle", help="add a vendor CA or self-signed VEN certificate to ven-trust.pem")
     p.add_argument("add_literal", metavar="add", choices=["add"])
     p.add_argument("pem")
@@ -203,6 +271,22 @@ def build_parser():
     p.add_argument("--operator", default="lab")
     p.add_argument("--ven", default="sim-hvac")
     p.add_argument("--force", action="store_true")
+
+    ca = sub.add_parser("ca-agent", help="certificate agent: signs and revokes for the operator UI (normally off)")
+    ca.add_argument("--dir", default="certs", help="lab PKI directory (default: certs)")
+    ca.add_argument("--socket", required=True, help="Unix socket to listen on, e.g. /run/ahri-vtn-ca/agent.sock")
+    ca.add_argument("--max-runtime", default=os.environ.get("AHRI_VTN_CA_MAX_RUNTIME", "4h"),
+                    help="stop after this long: 4h (default), 90m, 3600, or infinity for continuous operation")
+    ca.add_argument("--max-days", type=int, default=825, help="longest validity the agent issues (days)")
+    ca.add_argument("--issue-per-hour", type=int, default=20)
+    ca.add_argument("--revoke-per-hour", type=int, default=50)
+    ca.add_argument("--no-operator-issuance", action="store_true", help="issue VEN certificates only")
+    ca.add_argument("--no-generated-keys", action="store_true", help="sign CSRs only, never generate keys")
+    ca.add_argument("--allow-uid", type=int, action="append", default=[],
+                    help="additional user id allowed on the socket (root and the agent user always are)")
+    ca.add_argument("--allow-gid", type=int, action="append", default=[],
+                    help="group ids allowed on the socket (default: the agent's own group)")
+    ca.add_argument("--log-level", default="INFO")
 
     hp = sub.add_parser("hash-password", help="hash an operator password for the configuration")
     hp.add_argument("--password", help="password (prompted when omitted; the flag ends up in shell history and `ps`, "
@@ -228,6 +312,8 @@ def main(argv=None) -> int:
         return cmd_hash_password(args)
     if args.command == "gen-token":
         return cmd_gen_token(args)
+    if args.command == "ca-agent":
+        return cmd_ca_agent(args)
     if args.command == "tls-selfcheck":
         return cmd_tls_selfcheck(args)
     build_parser().print_help()

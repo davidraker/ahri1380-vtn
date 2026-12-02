@@ -19,9 +19,13 @@ and Small Commercial Applications*. It is built on a fork of [OpenLEADR](https:/
   findings instead of rejected (lenient mode).
 - A web UI + JSON API on a separate TLS listener (operator certificate or password login,
   CSRF protection, security headers), live-updating via server-sent events.
+- Certificate administration in the browser: inventory, downloads and a vendor bundle for every
+  operator; signing CSRs, issuing with one-time key downloads and revoking for administrators,
+  through a separate, normally-off certificate agent that holds the CA keys (the VTN never does).
 - OpenADR 2.0b security as specified: mutual TLS with both default cipher suites (rules 67/68),
   VEN identity by pinned certificate fingerprint (10.5.1) with 463 on mismatch, optional XML
-  signatures, TLS evidence recorded per message, and a lab PKI command (`ahri-vtn certs`).
+  signatures, TLS evidence recorded per message, and a lab PKI command (`ahri-vtn certs`) that also
+  signs device CSRs and revokes certificates, with CRLs enforced on both listeners without a restart.
 - Scripted conformance scenarios (Appendix C.3.4 / C.3.5) with pass / fail / manual assertions,
   operator prompts (e.g. "trigger the customer override now") and exportable run reports.
 - A simulated AHRI VEN (`sim_ven/`) for self-tests and demonstrations.
@@ -38,7 +42,10 @@ openleadr-python/        git submodule: OpenLEADR fork, branch ahri-1380 (VTN ex
 ahri_vtn/                the VTN test tool package
   config.py              TOML + environment configuration (secure by default)
   tls.py                 SSL contexts, 2.0b cipher-suite guarantee, certificate inspection, self-check
-  certs.py               lab PKI: CA, VTN (RSA + ECC), VEN and operator certificates
+  certs.py               lab PKI: CA, VTN (RSA + ECC), VEN and operator certificates, CSR signing, CRLs
+  revocation.py          per-request revocation check against the configured CRLs (both listeners)
+  ca_agent.py            the certificate agent (`ahri-vtn ca-agent`): CA keys, policy, audit, Unix socket
+  certadmin.py           the VTN side: inventory, downloads, agent client, one-time key downloads
   spec.py                AHRI 1380 Tables 4-8 as data, lenient name matching, validation helpers
   db/models.py           SQLAlchemy models (VENs, reports, samples, events, opts, messages, runs, findings)
   handlers/              registration, reports, events, raw message logging
@@ -78,7 +85,11 @@ python -m sim_ven.ahri_sim_ven --name sim-hvac --vtn-url https://localhost:8443/
 ```
 
 Port 443 needs `CAP_NET_BIND_SERVICE` (see `deploy/ahri-vtn.service`) or a container port mapping
-(`Dockerfile`); otherwise set `port = 8443`. Point the VEN under test at the OpenADR URL, give the
+(`Dockerfile`); otherwise set `port = 8443`. Deploying the systemd service (service user, file
+layout and permissions, hardened-umask hosts): user guide, section 14. Installing operator
+certificates in a browser and VEN certificates on a unit, including signing a unit's CSR:
+section 13.8. Revoking certificates: section 13.9. Certificate administration in the UI (the
+certificate agent, `deploy/ahri-vtn-ca.service`): section 15. Point the VEN under test at the OpenADR URL, give the
 vendor `certs/lab-ca.crt`, and pin the unit's certificate fingerprint on the dashboard (or pick it
 from the "Refused registrations" list after its first attempt). Mutual TLS is the default; plain
 HTTP exists only as the explicit development setting `[tls] mode = "plain"`. See the user guide,

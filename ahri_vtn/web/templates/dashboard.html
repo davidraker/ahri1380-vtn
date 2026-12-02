@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Dashboard{% endblock %}
 {% block content %}
+{% for w in cert_warnings %}<div class="flash bad small">{{ w }}</div>{% endfor %}
 <section class="cards" data-live>
   <div class="card"><div class="big">{{ counts.vens }}</div><div>VENs</div></div>
   <div class="card"><div class="big">{{ counts.events_active }}</div><div>live events</div></div>

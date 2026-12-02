@@ -149,6 +149,16 @@ class RegistrationHandler:
             rej.resolved = True
         return True
 
+    def note_revoked_certificate(self, fingerprint: str, subject: str, revoked: dict, remote: Optional[str]):
+        """A revoked certificate was presented: a finding on the VEN it is pinned to (if any) and an audit entry."""
+        with self.vtn.db.session() as s:
+            ven = s.scalar(select(models.Ven).where(models.Ven.fingerprint == fingerprint))
+            evidence = {"fingerprint": fingerprint, "subject": subject, "remote": remote, **revoked}
+            s.add(models.Finding(ven_pk=ven.id if ven else None, severity="warning", code="cert-revoked",
+                                 message=f"A revoked client certificate ({subject}, serial {revoked['serial']}, reason "
+                                         f"{revoked['reason'] or 'unspecified'}) was presented and refused with HTTP 403",
+                                 evidence=evidence, ts=utcnow()))
+
     # ------------------------------------------------------------------ OpenLEADR handlers
 
     async def ven_lookup(self, ven_id: str) -> Optional[dict]:

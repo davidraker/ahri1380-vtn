@@ -14,6 +14,7 @@ from aiohttp import web
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .. import spec
+from ..certs import REASONS
 from ..targets import Selection
 from ..util import parse_iso, utcnow
 from .api import read_body, selection_from, service_proxies, _bool, _float, _int, _qint, _qfloat
@@ -97,7 +98,9 @@ def status_class(status: str) -> str:
     return {"passed": "ok", "pass": "ok", "failed": "bad", "fail": "bad", "running": "run", "active": "run",
             "manual": "warn", "warning": "warn", "needs_review": "warn", "waiting": "warn", "info": "muted",
             "aborted": "muted", "error": "bad", "cancelled": "muted", "completed": "muted", "far": "info",
-            "near": "info", "optIn": "ok", "optOut": "bad", "created": "info", "queued": "muted"}.get(status or "", "")
+            "near": "info", "optIn": "ok", "optOut": "bad", "created": "info", "queued": "muted",
+            "valid": "ok", "ok": "ok", "expiring": "warn", "expired": "bad", "revoked": "bad", "refused": "bad"
+            }.get(status or "", "")
 
 
 def svg_series(points: list, width: int = 640, height: int = 120, y_min: Optional[float] = None,
@@ -179,6 +182,7 @@ class Ui:
                            events=await self.q.list_events(limit=10), runs=await self.q.list_runs(limit=5),
                            recent=list(self.vtn.bus.history)[-15:][::-1],
                            rejected=await self.registry.list_rejected(),
+                           cert_warnings=await self.vtn.certadmin.warnings(),
                            vtn_certs=[c.as_dict() for c in (self.vtn.tls_report.certificates if self.vtn.tls_report else [])])
 
     async def ven_page(self, request):
@@ -198,8 +202,13 @@ class Ui:
             "override": svg_series(series["Override State"], y_min=0, y_max=1, t_min=since, t_max=now, step=True),
         }
         recent_samples = await self.q.samples(ven_pk, limit=60, order="desc")
+        principal = request.get("principal")
+        ca = self.vtn.certadmin
+        cert = await ca.certificate_for_fingerprint(ven.get("fingerprint"))
         return self.render("ven.html", request, ven=ven, charts=charts, minutes=minutes, recent_samples=recent_samples,
-                           rated=rated, scenarios=await self.conformance.list_scenarios(),
+                           rated=rated, scenarios=await self.conformance.list_scenarios(), lab_cert=cert,
+                           ca_can_act=bool(principal and principal.admin) and await ca.enabled(),
+                           reasons=list(REASONS),
                            **await self.selector([f"ven:{ven_pk}"]))
 
     async def resource_page(self, request):
@@ -515,4 +524,6 @@ def setup_ui(vtn, app: web.Application):
         web.post(r"/ui/runs/{pk:\d+}/notes", ui.run_notes),
         web.static("/ui/static", str(HERE / "static"), show_index=False),
     ])
+    from .certs_views import setup_cert_routes
+    ui.certs = setup_cert_routes(vtn, ui, app)
     return ui

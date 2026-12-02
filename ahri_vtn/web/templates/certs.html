@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}Certificates{% endblock %}
+{% block content %}
+<h1>Certificates</h1>
+
+<section class="cards">
+  <div class="card"><div class="big">{{ counts.valid }}</div>valid</div>
+  <div class="card {{ 'bad' if counts.expiring }}"><div class="big">{{ counts.expiring }}</div>expiring in 30 days</div>
+  <div class="card"><div class="big">{{ counts.expired }}</div>expired</div>
+  <div class="card"><div class="big">{{ counts.revoked }}</div>revoked</div>
+  <div class="card">
+    <div class="big">{% if enabled %}<span class="tag ok">on</span>{% else %}<span class="tag muted">off</span>{% endif %}</div>
+    administration
+    {% if enabled %}<div class="small muted">{% if agent.mode == 'continuous' %}continuous{% else %}until {{ agent.expires_at|ts('%H:%M') }} ({{ remaining }} left){% endif %}</div>{% endif %}
+  </div>
+</section>
+
+{% if not enabled %}
+<p class="muted small">Certificate administration (signing, issuing, revoking) is off.
+{% if configured %}It is available while the certificate agent runs: <code>sudo systemctl start ahri-vtn-ca</code> on the VTN host (it stops by itself after the configured time).
+{% else %}This installation has no certificate agent configured (<code>[ca] agent_socket</code>); use <code>ahri-vtn certs</code> on the host.{% endif %}</p>
+{% elif not is_admin %}
+<p class="muted small">Certificate administration is on, but only administrators (operator certificates listed in <code>[ui] admin_fingerprints</code>) can use it. You are logged in as {{ principal.kind }} <b>{{ principal.name }}</b>.</p>
+{% endif %}
+
+<section class="two">
+<div>
+  <h2>Downloads</h2>
+  <table class="grid small">
+    <thead><tr><th>File</th><th>What it is</th></tr></thead>
+    <tbody>
+    {% set what = {'lab-ca.crt': 'Lab CA: give it to vendors so units trust the VTN', 'vtn-rsa.crt': 'VTN certificate, RSA (for units that pin it)',
+                   'vtn-ecc.crt': 'VTN certificate, ECC (for units that pin it)', 'ven-trust.pem': 'Trust bundle the VTN uses for VEN certificates',
+                   'lab-ca.crl': 'Revocation list of the lab CA', 'operator-ca.crt': 'Operator CA (UI logins)', 'operator-ca.crl': 'Revocation list of the operator CA'} %}
+    {% for f in files %}<tr><td><a href="/ui/certs/files/{{ f.name }}">{{ f.name }}</a></td><td>{{ what.get(f.name, '') }}</td></tr>{% endfor %}
+    <tr><td><a href="/ui/certs/vendor-bundle.zip">vendor bundle (.zip)</a></td><td>lab CA, VTN certificates and a README with the VTN URL and fingerprints</td></tr>
+    </tbody>
+  </table>
+</div>
+<div>
+  <h2>Authorities and revocation lists</h2>
+  <table class="grid small">
+    <thead><tr><th>CA</th><th>Subject</th><th>Expires</th><th>CRL</th></tr></thead>
+    <tbody>{% for ca in cas %}{% set crl = crls|selectattr('ca', 'equalto', ca.ca)|first %}
+      <tr><td>{{ ca.ca }}</td><td>{{ ca.subject }}</td><td>{{ ca.not_after|ts('%Y-%m-%d') }}</td>
+        <td>{% if crl and crl.present %}{{ crl.entries }} revoked, next update {{ crl.next_update|ts('%Y-%m-%d') }}{% else %}<span class="tag warn">no CRL</span>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">no lab PKI in {{ config.ca.certs_dir }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% if can_act %}
+  <form method="post" action="/ui/certs/crl" class="inline">{{ csrf_field }}<button class="btn small">Re-sign both CRLs now</button><span class="muted small">new next-update date one year ahead</span></form>
+  {% endif %}
+</div>
+</section>
+
+{% if can_act %}
+<section class="two">
+<div>
+  <h2>Sign a certificate signing request</h2>
+  <form method="post" action="/ui/certs/sign/preview" enctype="multipart/form-data" class="stack">{{ csrf_field }}
+    <label>CSR (PEM) <textarea name="csr_text" rows="6" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea></label>
+    <label>or a file (PEM or DER) <input type="file" name="csr_file" accept=".csr,.req,.pem,.der"></label>
+    <div class="params">
+      <label>Kind <select name="kind"><option value="ven">VEN (lab CA)</option>{% if 'operator' in agent.policy.kinds %}<option value="operator">operator (operator CA)</option>{% endif %}</select></label>
+      <label>Name <input name="name" value="{{ prefill_name }}" placeholder="from the CSR's CN" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"></label>
+      <label>Validity (days) <input name="days" type="number" min="1" max="{{ agent.policy.max_days }}" value="{{ agent.policy.max_days }}"></label>
+    </div>
+    {% if prefill_ven %}<input type="hidden" name="ven_pk" value="{{ prefill_ven }}">{% endif %}
+    <div><button class="btn primary">Check the request</button> <span class="muted small">nothing is signed until you confirm on the next page</span></div>
+  </form>
+</div>
+<div>
+  {% if agent.policy.generated_keys %}
+  <h2>Issue with a generated key</h2>
+  <form method="post" action="/ui/certs/issue" class="stack">{{ csrf_field }}
+    <div class="params">
+      <label>Kind <select name="kind"><option value="ven">VEN (lab CA)</option>{% if 'operator' in agent.policy.kinds %}<option value="operator">operator (operator CA)</option>{% endif %}</select></label>
+      <label>Name <input name="name" value="{{ prefill_name }}" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"></label>
+      <label>Key <select name="key_type"><option value="rsa">RSA 2048</option><option value="ecc">ECC P-256</option></select></label>
+      <label>Validity (days) <input name="days" type="number" min="1" max="{{ agent.policy.max_days }}" value="{{ agent.policy.max_days }}"></label>
+    </div>
+    {% if prefill_ven %}<input type="hidden" name="ven_pk" value="{{ prefill_ven }}">{% endif %}
+    <div><button class="btn primary">Issue</button> <span class="muted small">the key is not stored: you download it once, as a password-protected .p12</span></div>
+  </form>
+  {% endif %}
+</div>
+</section>
+{% endif %}
+
+<h2>Issued certificates <span class="muted small">({{ certs|length }} of {{ all_count }})</span></h2>
+<form method="get" class="inline">
+  <select name="kind"><option value="">all kinds</option>{% for k in ['ven', 'operator', 'vtn'] %}<option value="{{ k }}" {{ 'selected' if k == kind_filter }}>{{ k }}</option>{% endfor %}</select>
+  <select name="status"><option value="">any status</option>{% for s in ['valid', 'expiring', 'expired', 'revoked'] %}<option value="{{ s }}" {{ 'selected' if s == status_filter }}>{{ s }}</option>{% endfor %}</select>
+  <button class="btn">Filter</button>
+</form>
+<table class="grid small">
+  <thead><tr><th>Kind</th><th>Name</th><th>Subject</th><th>Fingerprint</th><th>Expires</th><th>Status</th><th>VEN</th><th>Issued</th><th></th></tr></thead>
+  <tbody>{% for c in certs %}
+    <tr>
+      <td>{{ c.kind }}{% if c.admin %} <span class="tag info">admin</span>{% endif %}</td>
+      <td>{{ c.name }}</td>
+      <td>{{ c.subject }}<div class="muted">serial {{ c.serial }} &middot; {{ c.key_type }}</div></td>
+      <td><code>{{ c.fingerprint }}</code></td>
+      <td>{{ c.not_after|ts('%Y-%m-%d') }}</td>
+      <td><span class="tag {{ c.status|status_class }}">{{ c.status }}</span>{% if c.status == 'revoked' %}<div class="muted">{{ c.revocation_reason }}, {{ c.revoked_at|ts('%Y-%m-%d') }}</div>{% endif %}</td>
+      <td>{% if c.ven %}<a href="/ui/vens/{{ c.ven.id }}">{{ c.ven.name }}</a>{% endif %}</td>
+      <td>{{ c.issued_at|ts('%Y-%m-%d') if c.issued_at else '' }}<div class="muted">{{ c.issued_by }}{% if c.key_origin == 'csr' %} &middot; from CSR{% elif c.key_origin == 'generated-not-stored' %} &middot; key not stored{% endif %}</div></td>
+      <td>
+        {% if c.file_present %}<a class="btn small" href="/ui/certs/files/{{ c.file }}">.crt</a>{% endif %}
+        {% if can_act and c.status != 'revoked' %}
+        <details><summary class="small">revoke</summary>
+          <form method="post" action="/ui/certs/revoke" class="stack">{{ csrf_field }}
+            <input type="hidden" name="serial" value="{{ c.serial }}"><input type="hidden" name="ca" value="{{ c.issuer }}"><input type="hidden" name="name" value="{{ c.name }}">
+            <label>Reason <select name="reason">{% for r in reasons %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select></label>
+            <label>Type <b>{{ c.name }}</b> to confirm <input name="confirm" autocomplete="off" required></label>
+            <button class="btn small danger">Revoke</button>
+          </form>
+        </details>
+        {% elif can_act and c.revocation_reason == 'certificate_hold' %}
+        <form method="post" action="/ui/certs/unrevoke" class="inline">{{ csrf_field }}<input type="hidden" name="serial" value="{{ c.serial }}"><input type="hidden" name="ca" value="{{ c.issuer }}"><button class="btn small">Release hold</button></form>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}<tr><td colspan="9" class="muted">none</td></tr>{% endfor %}</tbody>
+</table>
+
+{% if actions %}
+<h2>Recent certificate actions</h2>
+<table class="grid small">
+  <thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Certificate</th><th>Result</th></tr></thead>
+  <tbody>{% for a in actions %}
+    <tr><td>{{ a.ts|ts }}</td><td>{{ a.principal }} <span class="muted">{{ a.remote }}</span></td><td>{{ a.action }}</td>
+      <td>{{ a.kind or '' }} {{ a.name or '' }}{% if a.serial %} <span class="muted">serial {{ a.serial }}</span>{% endif %}</td>
+      <td><span class="tag {{ a.result|status_class }}">{{ a.result }}</span> <span class="muted">{{ a.detail or '' }}</span></td></tr>
+  {% endfor %}</tbody>
+</table>
+{% endif %}
+{% endblock %}

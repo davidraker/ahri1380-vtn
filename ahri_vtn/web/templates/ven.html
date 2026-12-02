@@ -28,7 +28,27 @@
       <tr><th>SHA-256</th><td><code class="small">{{ ven.fingerprint_sha256 }}</code></td></tr>
       {% endif %}
       <tr><th>Last connection</th><td>{{ ven.last_tls_version or '-' }} {{ ven.last_tls_cipher or '' }}{% if ven.last_remote %} <span class="muted">from {{ ven.last_remote }}</span>{% endif %}</td></tr>
+      {% if ven.fingerprint %}<tr><th>Lab PKI</th><td>{% if lab_cert %}<span class="tag {{ lab_cert.status|status_class }}">{{ lab_cert.status }}</span>
+        {{ lab_cert.kind }}-{{ lab_cert.name }}, serial <code class="small">{{ lab_cert.serial }}</code>, expires {{ lab_cert.not_after|ts('%Y-%m-%d') }}
+        {% if lab_cert.status == 'revoked' %}<span class="muted small">({{ lab_cert.revocation_reason }})</span>{% endif %}
+        {% else %}<span class="muted">not issued by the lab CA (vendor or self-signed certificate)</span>{% endif %}</td></tr>{% endif %}
     </table>
+    {% if ca_can_act %}
+    <div class="actions">
+      <a class="btn small" href="/ui/certs?ven={{ ven.id }}&amp;name={{ ven.ven_name|urlencode }}">Issue a {{ 'replacement' if lab_cert else 'lab' }} certificate</a>
+      {% if lab_cert and lab_cert.status != 'revoked' %}
+      <details><summary class="small">Revoke this certificate</summary>
+        <form method="post" action="/ui/certs/revoke" class="stack">{{ csrf_field }}
+          <input type="hidden" name="serial" value="{{ lab_cert.serial }}"><input type="hidden" name="ca" value="{{ lab_cert.issuer }}">
+          <input type="hidden" name="name" value="{{ lab_cert.name }}"><input type="hidden" name="back" value="/ui/vens/{{ ven.id }}">
+          <label>Reason <select name="reason">{% for r in reasons %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select></label>
+          <label>Type <b>{{ lab_cert.name }}</b> to confirm <input name="confirm" autocomplete="off" required></label>
+          <button class="btn small danger">Revoke</button>
+        </form>
+      </details>
+      {% endif %}
+    </div>
+    {% endif %}
     <form method="post" action="/ui/vens/{{ ven.id }}/pin-fingerprint" class="inline">{{ csrf_field }}
       <input name="fingerprint" placeholder="fingerprint XX:XX:...:XX or SHA-256" size="34" required>
       <button class="btn small">{{ 'Re-pin' if ven.fingerprint else 'Pin' }} fingerprint</button>

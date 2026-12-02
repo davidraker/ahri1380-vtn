@@ -63,6 +63,7 @@ class TlsConfig(BaseModel):
     ecc_key: Optional[str] = None
     ecc_key_passphrase_env: Optional[str] = None
     client_ca_file: Optional[str] = None    # trust bundle for VEN certificates
+    crl_files: list[str] = Field(default_factory=list)   # CRLs checked on every request (mutual mode)
     min_version: Literal["1.2", "1.3"] = "1.2"
     ciphers: str = "openadr-default"
     fingerprint_policy: Literal["pinned", "first-use", "ca-only"] = "pinned"
@@ -109,28 +110,53 @@ class UiConfig(BaseModel):
     client_cert: Literal["optional", "required"] = "optional"
     operator_ca_file: Optional[str] = None
     operator_fingerprints: list[str] = Field(default_factory=list)
+    crl_files: list[str] = Field(default_factory=list)   # CRLs of the operator CA, checked on every request
+    # Certificate administration (sign / issue / revoke in the UI): operator certificates listed here,
+    # and Bearer tokens from this variable. Password logins and ordinary API tokens never qualify.
+    admin_fingerprints: list[str] = Field(default_factory=list)
+    admin_tokens_env: Optional[str] = None
     password_auth: bool = True
     basic_auth_user: Optional[str] = None
     basic_auth_password_hash: Optional[SecretStr] = None
     api_tokens_env: Optional[str] = None
     max_sse_clients: int = 20
 
-    @field_validator("operator_fingerprints")
+    @field_validator("operator_fingerprints", "admin_fingerprints")
     @classmethod
-    def _normalise_fingerprints(cls, values):
+    def _normalise_fingerprints(cls, values, info):
         try:
             return [normalize_fingerprint(v) for v in values]
         except ValueError as err:
-            raise ValueError(f"[ui] operator_fingerprints: {err}") from None
+            raise ValueError(f"[ui] {info.field_name}: {err}") from None
 
     def key_passphrase(self) -> Optional[str]:
         return os.environ.get(self.key_passphrase_env) if self.key_passphrase_env else None
 
     def api_tokens(self) -> list[str]:
-        if not self.api_tokens_env:
-            return []
-        raw = os.environ.get(self.api_tokens_env, "")
-        return [t.strip() for t in raw.split(",") if t.strip()]
+        return _tokens(self.api_tokens_env)
+
+    def admin_tokens(self) -> list[str]:
+        return _tokens(self.admin_tokens_env)
+
+
+def _tokens(env_name: Optional[str]) -> list[str]:
+    if not env_name:
+        return []
+    raw = os.environ.get(env_name, "")
+    return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+class CaConfig(BaseModel):
+    """Certificate administration from the UI through the certificate agent (`ahri-vtn ca-agent`)."""
+    model_config = ConfigDict(extra="forbid")
+
+    # Socket of the agent. Empty: no CA administration in this installation (the Certificates page
+    # is read-only). Set: sign / issue / revoke appear while the agent is running.
+    agent_socket: Optional[str] = None
+    certs_dir: str = "certs"                # the lab PKI directory (read-only for the VTN)
+    probe_seconds: float = 3.0              # how long an agent up/down observation is reused
+    download_ttl_seconds: int = 600         # one-time .p12 downloads expire after this long
+    max_csr_bytes: int = 16384
 
 
 class LimitsConfig(BaseModel):
@@ -166,6 +192,7 @@ class Config(BaseModel):
     signatures: SignaturesConfig = Field(default_factory=SignaturesConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    ca: CaConfig = Field(default_factory=CaConfig)
 
     # ------------------------------------------------------------------ validation
 
@@ -252,7 +279,7 @@ def _apply_env(data: dict) -> dict:
     """Override top-level scalar fields from AHRI_VTN_* environment variables."""
     for name, field in Config.model_fields.items():
         env_name = ENV_PREFIX + name.upper()
-        if env_name in os.environ and name not in ("thresholds", "tls", "ui", "signatures", "limits"):
+        if env_name in os.environ and name not in ("thresholds", "tls", "ui", "signatures", "limits", "ca"):
             raw = os.environ[env_name]
             annotation = field.annotation
             if annotation is bool:

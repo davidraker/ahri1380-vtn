@@ -20,6 +20,8 @@ Contents
 11. Data storage and export
 12. Troubleshooting
 13. Securing the test tool: TLS, client certificates and operator access
+14. Running as a systemd service
+15. Certificate administration in the UI
 
 ---
 
@@ -160,15 +162,16 @@ Operator UI on https://127.0.0.1:9443/ui/ (client certificates optional, passwor
 ```
 
 Open `https://127.0.0.1:9443/ui/` in a browser on the VTN host (or through an SSH tunnel or
-VPN), accept or import the lab CA, and log in with the operator certificate or the password.
+VPN), accept or import the lab CA, and log in with the operator certificate or the password
+(section 13.8 shows how to install both in the browser).
 Stop the VTN with Ctrl-C; all data is already on disk in the SQLite file, and VENs that stay
 registered continue to work after a restart because registrations and pinned certificates are
 persisted.
 
 Running as a service: `deploy/ahri-vtn.service` is a hardened systemd unit (unprivileged user,
-`CAP_NET_BIND_SERVICE` for port 443, self-check before start); `Dockerfile` builds a pinned
-container image whose build fails if the cipher-suite self-check does not pass. The process
-needs write access to the directory holding the SQLite file and read access to the keys.
+`CAP_NET_BIND_SERVICE` for port 443, self-check before start); section 14 walks through the
+installation step by step. `Dockerfile` builds a pinned container image whose build fails if the
+cipher-suite self-check does not pass.
 
 ## 5. Connecting the equipment under test
 
@@ -178,11 +181,13 @@ Configure the VEN (per the manufacturer's instructions, Appendix C.3.1) with:
   run on 443). The host name or IP address must be one of the Subject Alternative Names of the
   VTN certificate (`ahri-vtn certs vtn --san ...`).
 - **Trust**: give the vendor `certs/lab-ca.crt` (or the VTN certificates themselves if the unit
-  pins a certificate) so the unit accepts the VTN. Never hand out a `.key` file.
+  pins a certificate) so the unit accepts the VTN. Never hand out the VTN or CA keys
+  (`vtn-*.key`, `*-ca.key`); the only key that leaves the VTN host is a lab-issued VEN key, to the
+  unit it belongs to (section 13.8.2).
 - **The unit's certificate**: OpenADR 2.0b requires the unit to present a client certificate.
   Add the issuing CA (or the device certificate itself, for self-signed prototypes) to the trust
   bundle with `ahri-vtn certs bundle add <pem>`, or issue a lab certificate with
-  `ahri-vtn certs ven --name <unit>` and load it into the unit.
+  `ahri-vtn certs ven --name <unit>` and load it into the unit (section 13.8.2).
 - **VEN name and fingerprint**: with the default `fingerprint_policy = "pinned"`, add the VEN on
   the dashboard with its certificate fingerprint (printed by the vendor, by
   `ahri-vtn certs fingerprint <pem>`, or shown in the dashboard's "Refused registrations" list
@@ -402,6 +407,9 @@ curl -s --cacert certs/lab-ca.crt -H "Authorization: Bearer $TOKEN" -H "Content-
 | `GET /api/tls` | The VTN certificates (subject, SANs, expiry, fingerprints) to hand to vendors, and the cipher suites offered. |
 | `POST /api/vens/{id}/fingerprint`, `DELETE /api/vens/{id}/fingerprint` | Pin (`fingerprint`: OpenADR or SHA-256 form) or clear the VEN's certificate. |
 | `GET /api/rejected-registrations`, `POST /api/rejected-registrations/{id}/dismiss` | Registrations refused because of their certificate. |
+| `GET /api/certs` | Issued certificates with status and linked VEN, CRLs, CAs, downloadable files, whether administration is enabled and whether you are an administrator (section 15). |
+| `GET /api/certs/files/{name}`, `GET /api/certs/vendor-bundle.zip` | Public certificate files (`*.crt`, `*.crl`, `ven-trust.pem`); never keys. |
+| `POST /api/certs/sign`, `/issue`, `/revoke`, `/unrevoke`, `/crl` | Certificate administration (administrators, agent running; 404 otherwise). `sign`: `kind`, `name`, `days`, `csr_pem`. `issue`: `kind`, `name`, `key_type` (`rsa`/`ecc`), `days`; the answer carries `p12_b64` and `p12_password` once. `revoke`: `serial`, `ca` (`lab-ca`/`operator-ca`), `reason`. |
 | `GET /api/spec`, `GET /api/presets` | The AHRI tables and event presets as data. |
 | `GET /api/vens`, `POST /api/vens` | List VENs; add one (`ven_name`, optional `ven_id`, `notes`, `fingerprint`). |
 | `GET /api/vens/{id}` | Full VEN detail (registration, reports, checklist, latest values, events, opts, findings). |
@@ -485,6 +493,10 @@ re-register automatically because their venIDs are no longer known.
   registrations" list shows the fingerprint and offers to pin it or to add the VEN with it.
   The Findings page shows `cert-unknown-fingerprint` / `cert-fingerprint-mismatch`. With
   `auto_accept_unknown_vens = false` the VEN name must be added first (`reg-unknown-ven`).
+- **VEN or operator gets HTTP 403 "certificate revoked".** The certificate is on a CRL in
+  `crl_files`. Check with `ahri-vtn certs show` (marked `REVOKED`) or `ahri-vtn certs crl` (lists
+  the serials). Issue a new certificate and re-pin it, or `certs unrevoke` if it was a mistake
+  (section 13.9).
 - **"cannot offer the OpenADR 2.0b default cipher suite(s)" at start-up.** Run
   `ahri-vtn tls-selfcheck`; see section 13.6. Usually the ECC certificate is missing
   (`ecc_cert` / `ecc_key`) or the host's OpenSSL policy removed static RSA key exchange.
@@ -545,13 +557,20 @@ development mode only.
 | Command | Produces |
 |---|---|
 | `certs quickstart --san <name-or-ip> ...` | Everything below in one go, plus a configuration snippet. |
-| `certs init-ca` | `lab-ca.crt/.key` (signs VTN and VEN certificates), `operator-ca.crt/.key` (signs operator certificates), `ven-trust.pem` (the VEN trust bundle, initially the lab CA). |
+| `certs init-ca` | `lab-ca.crt/.key` (signs VTN and VEN certificates), `operator-ca.crt/.key` (signs operator certificates), `ven-trust.pem` (the VEN trust bundle, initially the lab CA), and an empty, signed CRL for each CA (`lab-ca.crl`, `operator-ca.crl`). |
 | `certs vtn --san vtn.lab --san 192.168.10.5` | `vtn-rsa.crt/.key` (RSA 2048) and `vtn-ecc.crt/.key` (P-256) with those Subject Alternative Names. |
 | `certs ven --name unit-3 [--ecc] [--p12-password ...]` | A client certificate for a unit or the simulator; prints its OpenADR fingerprint. |
 | `certs operator --name dmr` | An operator certificate and a `.p12` for the browser; prints the fingerprint for `operator_fingerprints`. |
+| `certs sign --csr unit-3.csr [--kind ven\|operator] [--name unit-3]` | A certificate for a key generated on the unit (or in an operator's key store) from its certificate signing request; the key never leaves the device (section 13.8). |
+| `certs revoke --name unit-3 [--reason key-compromise]` | Adds the certificate to `lab-ca.crl` (or `operator-ca.crl`); a running VTN refuses it within seconds (section 13.9). Also `--cert`, `--fingerprint`, or `--serial` with `--ca`. |
+| `certs unrevoke --serial <hex> --ca lab` | Takes an entry off a CRL again (a hold, or a mistake). |
+| `certs crl [--days 365]` | Creates missing CRLs, re-signs existing ones with a new next-update date, lists the revoked serials. |
+
+Every command records what it issued in `certs/inventory.json` and appends to `certs/ca-audit.jsonl`;
+the same work can be done in the browser through the certificate agent (section 15).
 | `certs bundle add vendor-ca.pem` | Adds a vendor CA, an OpenADR Alliance CA, or a single self-signed device certificate to `ven-trust.pem`. |
 | `certs fingerprint cert.pem` | OpenADR and SHA-256 fingerprints of any certificate. |
-| `certs show` | Every certificate in `certs/` and in the configuration, with expiry warnings. |
+| `certs show` | Every certificate in `certs/` and in the configuration, with expiry warnings and `REVOKED` marks. |
 
 Private keys are written with mode 0600 and must stay on the VTN host. `certs/`, `*.key`,
 `*.crt`, `*.pem` and `*.p12` are ignored by git.
@@ -592,7 +611,7 @@ The UI/API listener (`[ui]`) is always separate, always TLS, and never anonymous
 
 Bind the listener to `127.0.0.1` (default) and reach it through SSH or a VPN, or set `host` to
 the operator network deliberately. Import `operator-<name>.p12` into the browser for
-password-less login; import `lab-ca.crt` to avoid certificate warnings for the UI.
+password-less login; import `lab-ca.crt` to avoid certificate warnings for the UI (section 13.8).
 
 ### 13.6 Guaranteeing the mandated cipher suites
 
@@ -626,9 +645,12 @@ or Fedora/RHEL with the explicit cipher list as shipped.
 
 ### 13.6a Known limitations
 
-- **No revocation checking.** Neither trust store consults CRLs or OCSP. To exclude a device,
-  clear or re-pin its fingerprint (pinned / first-use policies) or remove its CA from the trust
-  bundle; in `ca-only` mode removing the CA is the only lever.
+- **Revocation is by CRL file, checked by the tool, not during the handshake.** A revoked
+  certificate completes the TLS handshake and is refused on its first request (HTTP 403), which is
+  what makes the refusal visible in the log and on the VEN page (section 13.9). There is no OCSP,
+  and CRLs are not fetched from distribution points: a vendor CA's CRL is copied to the VTN host
+  and listed in `crl_files`. Self-signed device certificates cannot be revoked by a CRL; remove
+  them from the trust bundle or un-pin them.
 - **`server` mode does not verify venIDs.** Without client certificates a message's venID is taken
   as sent, as on plain HTTP; the mode exists for prototypes and is flagged with
   `tls-no-client-cert` findings. In `mutual` mode a message whose certificate is not the one pinned
@@ -643,13 +665,584 @@ or Fedora/RHEL with the explicit cipher list as shipped.
 
 - Build or install on the target host and run `ahri-vtn tls-selfcheck`.
 - Create the PKI (`certs quickstart --san ...` with every name and address the units will use),
-  the operator password hash, and `config.toml`; keep `config.toml` and `certs/` readable by the
-  service user only.
+  the operator password hash, and `config.toml`; set ownership and modes as in section 14.4
+  (the service reads the VTN keys and the config, never the CA keys).
 - Firewall: only the OpenADR port (443, or 8443) reaches the equipment network; the UI port
   (9443) is local, SSH or VPN only.
-- Port 443: `deploy/ahri-vtn.service` grants `CAP_NET_BIND_SERVICE`; containers map the port.
+- Port 443: `deploy/ahri-vtn.service` grants `CAP_NET_BIND_SERVICE` (section 14); containers map the port.
 - Give the vendor `lab-ca.crt` and the VTN URL; obtain the unit's certificate or CA and its
-  fingerprint; add them (`certs bundle add`, Add VEN with fingerprint).
+  fingerprint, or its CSR (`certs sign`); add them (`certs bundle add`, Add VEN with fingerprint).
+- `crl_files` set on both listeners (section 13.9); `tls-selfcheck` lists the CRLs. Re-sign them
+  with `certs crl` before their next-update date (yearly).
 - Never run `mode = "plain"` on a host that equipment can reach.
 - Back up the SQLite file (raw messages and evidence) with the VTN stopped.
 - Keep `lxml`, `signxml`, `cryptography` and `aiohttp` current (`pip install -U`; `pip-audit`).
+
+### 13.8 Installing client certificates
+
+Two kinds of client certificate are in play: the **operator certificate** a browser or script
+presents to the UI listener (9443), and the **VEN certificate** a unit presents to the OpenADR
+listener (443). Both come out of `ahri-vtn certs`; on a service deployment run those commands as
+root from `/opt/ahri-vtn` (`sudo .venv/bin/ahri-vtn certs ...`) and apply section 14.4 afterwards.
+
+#### 13.8.1 Operator certificate (browser and scripts)
+
+`certs quickstart` creates `operator-lab`; make one per person with
+`ahri-vtn certs operator --name <person>`. Either command writes `operator-<name>.crt`, `.key` and
+`.p12` and prints two values that are not stored anywhere else:
+
+```
+created certs/operator-lab.crt and operator-lab.p12 (import password: Xk3...)
+fingerprint for [ui] operator_fingerprints: 4A:91:...
+```
+
+Note the import password; if it is lost, issue the certificate again. Pass `--p12-password` to
+choose it yourself. To admit only the listed people rather than any certificate from the operator
+CA, put their fingerprints in `[ui] operator_fingerprints` and restart.
+
+**Copy the `.p12` to the operator's machine** over a secure channel (for example
+`scp admin@vtn-host:/opt/ahri-vtn/certs/operator-lab.p12 .` after copying it somewhere the admin
+account can read), never by e-mail together with its password. Compare `sha256sum` on both ends.
+Delete the `.p12` from the VTN host once it is imported; the service does not use it.
+
+**Import it, together with the lab CA**, so the browser both presents the certificate and trusts
+the UI. Copy `lab-ca.crt` the same way (it is public). Names of menu entries vary between
+versions:
+
+| Browser / OS | Operator certificate (`.p12`) | Lab CA (`lab-ca.crt`) |
+|---|---|---|
+| Chrome, Edge on Windows | Double-click the `.p12`: Certificate Import Wizard, *Current User*, enter the import password, *Automatically select the certificate store*. | Double-click `lab-ca.crt`, *Install Certificate*, *Current User*, *Place all certificates in*: **Trusted Root Certification Authorities**. |
+| Chrome on macOS, Safari | Double-click the `.p12`, add to the *login* keychain, enter the import password. | Double-click `lab-ca.crt`, then in Keychain Access open it and set *Trust → When using this certificate* to **Always Trust**. |
+| Chrome on Linux | *Settings → Privacy and security → Security → Manage certificates → Your certificates → Import*. | Same dialog, *Authorities → Import*, tick **Trust this certificate for identifying websites**. |
+| Firefox (all systems, own store) | *Settings → Privacy & Security → Certificates → View Certificates → Your Certificates → Import*. | Same dialog, *Authorities → Import*, tick **Trust this CA to identify websites**. |
+
+Restart the browser, then open `https://<vtn-host>:9443/ui/` using a name from the VTN
+certificate's SANs (an IP address that is not a SAN gives a certificate warning even with the CA
+installed). The browser asks which certificate to present: choose `operator-<name>` and you are
+logged in without a password; cancel to get the password prompt instead. Chrome remembers the
+choice until it is restarted.
+
+If an import tool rejects the correct password (older macOS Keychain versions and some embedded
+devices cannot read the AES-encrypted PKCS#12 that current OpenSSL and `cryptography` produce),
+convert it to the older 3DES format:
+
+```bash
+openssl pkcs12 -in operator-lab.p12 -nodes | \
+  openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -out operator-lab-3des.p12
+```
+
+**Operator key generated elsewhere.** An operator whose key lives in a smart card, an OS key store
+or a hardware token sends a CSR instead, and receives only the certificate:
+`sudo .venv/bin/ahri-vtn certs sign --csr jane.csr --kind operator --name jane`. Import the
+resulting `operator-jane.crt` next to the key it belongs to.
+
+**Scripts** use either the PEM pair or an API token (`[ui] api_tokens_env`, `ahri-vtn gen-token`):
+
+```bash
+curl --cacert lab-ca.crt --cert operator-lab.crt --key operator-lab.key https://<vtn-host>:9443/api/vens
+curl --cacert lab-ca.crt -H "Authorization: Bearer $TOKEN"         https://<vtn-host>:9443/api/vens
+```
+
+#### 13.8.2 VEN certificate (equipment and simulator)
+
+A unit either brings its own certificate, or gets one from the lab CA: signed from a request the
+unit generates (preferred, its private key never leaves it), or generated complete by the VTN.
+
+**Vendor certificate.** Ask the vendor for the unit's certificate (or the CA that issued it) in
+PEM form, then:
+
+```bash
+sudo .venv/bin/ahri-vtn certs bundle add vendor-ca.pem     # or the device certificate itself
+sudo .venv/bin/ahri-vtn certs fingerprint unit-3.pem      # the OpenADR fingerprint to pin
+sudo systemctl restart ahri-vtn                           # the trust bundle is read at start-up
+```
+
+and add the VEN on the dashboard with that fingerprint (or pin it from "Refused registrations"
+after the unit's first attempt). Nothing has to be installed on the unit except trust in the VTN:
+`lab-ca.crt` and the VTN URL.
+
+**Lab certificate from the unit's CSR (preferred).** Most OpenADR stacks can generate a key pair
+and a certificate signing request (CSR) on the device. Ask the vendor for the CSR (PEM or DER;
+`.csr`, `.req` or `.pem`), then:
+
+```bash
+sudo .venv/bin/ahri-vtn certs sign --csr unit-3.csr                  # file name from the CSR's CN
+sudo .venv/bin/ahri-vtn certs sign --csr unit-3.csr --name unit-3    # when the CN is not a usable file name
+```
+
+The command checks the request's signature (a request altered in transit is refused) and its key
+(RSA of at least 2048 bits, or ECC P-256 / P-384), keeps the requested subject, and issues the
+certificate with the tool's own extensions (client authentication only, no CA rights); extensions
+the CSR asks for, such as SANs, are ignored and listed. It writes `certs/ven-unit-3.crt` and
+prints the serial number and the OpenADR fingerprint; add the VEN with that fingerprint. Send the
+vendor `ven-unit-3.crt` and `lab-ca.crt`, both public, and nothing else.
+
+A CSR for a test unit or a script can be made with OpenSSL:
+
+```bash
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -keyout unit-3.key -out unit-3.csr -subj "/O=Vendor/CN=unit-3"
+```
+
+**Lab certificate generated by the VTN.** For prototypes that can only import a certificate with its
+key, and for the simulator:
+
+```bash
+sudo .venv/bin/ahri-vtn certs ven --name unit-3                       # RSA 2048, PEM
+sudo .venv/bin/ahri-vtn certs ven --name unit-3 --ecc                 # ECC P-256, if the unit prefers it
+sudo .venv/bin/ahri-vtn certs ven --name unit-3 --p12-password '...'  # also a PKCS#12 bundle
+```
+
+The command prints the OpenADR fingerprint; add the VEN with it. Give the unit (or the vendor,
+over a secure channel; the key is a secret) three files:
+
+- `ven-unit-3.crt` and `ven-unit-3.key`, or `ven-unit-3.p12` and its password, depending on what
+  the unit's configuration accepts: its client certificate and private key;
+- `lab-ca.crt`: the CA the unit must trust for the VTN.
+
+How the files are loaded depends on the product (web page, configuration tool, provisioning
+API); follow the manufacturer's instructions. Afterwards delete `ven-unit-3.key` and `.p12`
+from the VTN host or keep them root-only; the VTN identifies the unit by its fingerprint and
+never needs its key. The ECC P-256 variant also works with TLS libraries that cannot do RSA in
+the client role, and the VTN accepts both.
+
+**The simulator** uses the PEM files directly (section 9):
+`--cert certs/ven-sim-hvac.crt --key certs/ven-sim-hvac.key --ca-file certs/lab-ca.crt`. On a
+service deployment the key is root-only, so run the simulator with `sudo`, or copy the three files
+to the machine where it runs.
+
+### 13.9 Revoking certificates
+
+This section shows the command line; with the certificate agent running, the same is done on the
+Certificates page of the UI (section 15).
+
+Revoke a certificate when its key may be compromised, a unit leaves the test programme, a person
+leaves, or a certificate was issued by mistake. Each CA keeps a signed certificate revocation list
+(CRL) next to it: `certs/lab-ca.crl` for VTN and VEN certificates, `certs/operator-ca.crl` for
+operator certificates. `certs init-ca` creates both, empty.
+
+**Enable the check** (new configurations from `config.example.toml` or the `quickstart` snippet
+have it already):
+
+```toml
+[tls]
+crl_files = ["certs/lab-ca.crl"]          # add a vendor CA's CRL here as well, if it publishes one
+
+[ui]
+crl_files = ["certs/operator-ca.crl"]
+```
+
+Every CRL must be signed by a CA in the listener's trust store (`client_ca_file` for `[tls]`,
+`operator_ca_file` for `[ui]`); a missing file, a file that is not a CRL, an unknown issuer or a
+bad signature stops the VTN at start-up and fails `ahri-vtn tls-selfcheck`, which also prints each
+CRL's entry count and next update. An installation created before this feature has no CRL files:
+run `sudo .venv/bin/ahri-vtn certs crl` once, add the two lines, and restart.
+
+**Revoke:**
+
+```bash
+sudo .venv/bin/ahri-vtn certs revoke --name unit-3 --reason key-compromise
+sudo .venv/bin/ahri-vtn certs revoke --name jane --kind operator --reason affiliation-changed
+sudo .venv/bin/ahri-vtn certs revoke --fingerprint 8E:FA:2B:3D:15:5F:5C:CE:D7:DA
+sudo .venv/bin/ahri-vtn certs revoke --cert received/unit-3.crt
+sudo .venv/bin/ahri-vtn certs revoke --serial CFD7C8C3EAD3... --ca lab     # certificate file no longer at hand
+```
+
+`--name` finds `ven-<name>.crt`, `operator-<name>.crt` or `vtn-<name>.crt` (add `--kind` when more
+than one exists). The issuing CA is determined from the certificate's signature, so a certificate
+from another installation's lab CA (they all have the same default name) is refused rather than
+listed. Reasons: `unspecified` (default), `key-compromise`, `superseded`, `cessation-of-operation`,
+`affiliation-changed`, `certificate-hold`. Revoking twice is harmless.
+
+**Effect.** No restart is needed: the VTN checks the CRL files for changes at most every five
+seconds and refuses the certificate on its next request.
+
+- A VEN gets HTTP 403 "Client certificate revoked" on every request. The log records the subject,
+  serial, reason and address, and the VEN it is pinned to gets a `cert-revoked` finding (once per
+  process). Its records and pin stay as they are, as evidence; clear the pin on the VEN page when
+  the unit is re-keyed.
+- An operator gets HTTP 403 "Your client certificate has been revoked", even if a valid password
+  comes with it; the browser keeps offering the certificate until it is removed from its store.
+  Other operators are unaffected.
+- `ahri-vtn certs show` marks the certificate `REVOKED`; `GET /api/tls` lists the loaded CRLs.
+
+If a CRL file is replaced by something unusable while the VTN runs, the previous list stays in
+force and the log says so; the next start refuses the file.
+
+**Replace the certificate** by issuing a new one under the same or a new name (`certs ven --name
+unit-3 ...` or `certs sign --csr ... --force`), then re-pin the VEN with the new fingerprint.
+Revoke first: `--force` overwrites the old certificate file, after which `--serial` is the only way
+to reach it.
+
+**Undo** a hold or a mistake with `certs unrevoke --serial <hex> --ca lab|operator` (the serial is
+printed by `revoke` and listed by `certs crl`).
+
+**Keep the CRLs current.** A CRL carries a next-update date, one year after signing by default.
+Past that date the VTN keeps enforcing it but warns at start-up and in `tls-selfcheck`; re-sign
+both with `sudo .venv/bin/ahri-vtn certs crl` (no restart needed). Vendors who check the VTN's
+certificate against the lab CA's CRL can be given `lab-ca.crl`; it is a standard X.509 CRL
+(`openssl verify -crl_check -CAfile lab-ca.crt -CRLfile lab-ca.crl <cert>`).
+
+**Certificates the lab CA did not issue** are revoked by their own CA: copy that CA's CRL to the
+VTN host (PEM or DER), list it in `[tls] crl_files`, and replace the file whenever the vendor
+publishes a new one. A self-signed device certificate has no CA to revoke it; remove it from
+`ven-trust.pem` (edit the file, then restart) and clear its pin.
+
+## 14. Running as a systemd service
+
+`deploy/ahri-vtn.service` runs the VTN as an unprivileged user under a hardened systemd unit: the
+whole file system is read-only for the process except one data directory, home directories are
+invisible, no privilege can be gained, and the only capability is `CAP_NET_BIND_SERVICE` (port
+443). The unit therefore expects a specific layout; this section builds it. All commands are run
+as an administrator with `sudo`.
+
+### 14.1 Layout
+
+| Path | Owner | Mode | Contents |
+|---|---|---|---|
+| `/opt/ahri-vtn/` | `root:root` | `0755` (files `0644`) | Repository checkout and `.venv`. Read-only for the service. |
+| `/opt/ahri-vtn/data/` | `ahri-vtn:ahri-vtn` | `0700` | SQLite database (and its `-wal` / `-shm` files). The only writable path. |
+| `/opt/ahri-vtn/certs/` | `root:ahri-vtn` | `0750` | Lab PKI. |
+| `certs/*.crt`, `*.pem`, `*.crl`, `README.txt` | `root:ahri-vtn` | `0644` | Public. CRLs written later by `certs revoke` / `certs crl` are `root:root 0644`, which is fine: the directory's group lets the service in. |
+| `certs/vtn-rsa.key`, `vtn-ecc.key` | `root:ahri-vtn` | `0640` | The only keys the service reads. |
+| `certs/*-ca.key`, `ven-*.key`, `operator-*.key`, `*.p12` | `root:root` | `0600` | Issuing and client keys. The service never needs them; a compromised service must not be able to mint trusted certificates. |
+| `/etc/ahri-vtn/` | `root:ahri-vtn` | `0750` | Configuration directory. |
+| `/etc/ahri-vtn/config.toml` | `root:ahri-vtn` | `0640` | Read by the service, not writable by it. Holds the password hash, never a password. |
+| `/etc/ahri-vtn/env` | `root:root` | `0600` | Optional secrets (key passphrases, API tokens, database password). systemd reads it as root before switching user. |
+
+With the certificate agent (section 15) the PKI directory and the CA keys belong to
+`ahri-vtn-ca:ahri-vtn` instead of `root`; the modes stay the same.
+
+### 14.2 Create the service user
+
+The `ahri-vtn` user is not created by anything else. It is a system account with no password,
+no login shell and no sudo rights; do not reuse an administrator account for it.
+
+```bash
+sudo useradd --system --home-dir /opt/ahri-vtn --no-create-home \
+             --shell /usr/sbin/nologin ahri-vtn
+```
+
+### 14.3 Install the code
+
+Many hardened hosts give root a umask of 077 or 027 (`UMASK` in `/etc/login.defs`), which makes
+everything below `/opt/ahri-vtn` private to root: `cd /opt/ahri-vtn` fails for other users and
+the service fails with `status=200/CHDIR` or `203/EXEC`. Set the umask explicitly in a root shell
+for the installation:
+
+```bash
+sudo -i
+umask 022
+git clone --recurse-submodules https://github.com/davidraker/ahri1380-vtn.git /opt/ahri-vtn
+cd /opt/ahri-vtn
+python3 -m venv .venv                 # Debian/Ubuntu: apt install python3-venv first
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ./openleadr-python -e .        # or -e ".[postgres]"
+install -d -o ahri-vtn -g ahri-vtn -m 0700 /opt/ahri-vtn/data
+exit
+```
+
+Build the virtualenv from a system interpreter (`/usr/bin/python3`). An interpreter installed
+under a home directory (pyenv, uv's managed Pythons) is invisible to the service because of
+`ProtectHome=true`.
+
+If the umask step was missed, or after any later `git pull` / `pip install`, repair the modes
+(this leaves `certs/` and `data/` alone and does not follow symlinks into `/usr`):
+
+```bash
+sudo find /opt/ahri-vtn \( -path /opt/ahri-vtn/certs -o -path /opt/ahri-vtn/data \) -prune \
+     -o ! -type l -exec chmod u+rwX,go+rX,go-w {} +
+```
+
+### 14.4 Certificates
+
+Create the PKI with every name the units and operators will use for the VTN (at least its DNS
+name; IP addresses only if units connect by address), then set ownership and modes as in 14.1:
+
+```bash
+cd /opt/ahri-vtn
+sudo .venv/bin/ahri-vtn certs quickstart --san vtn.example.org     # note the operator import password
+sudo chown -R root:ahri-vtn certs
+sudo chmod 0750 certs
+sudo chmod 0640 certs/vtn-rsa.key certs/vtn-ecc.key
+sudo chown root:root certs/*-ca.key certs/ven-*.key certs/operator-*.key certs/*.p12
+sudo chmod 0600      certs/*-ca.key certs/ven-*.key certs/operator-*.key certs/*.p12
+```
+
+Certificates, CRLs, the trust bundle and the README are always written `0644` and keys `0600`,
+whatever the umask, and an existing `certs/` directory keeps its mode. Revoking needs no
+permission changes: the CRL is replaced in place and the service picks it up within seconds. New files created later by
+`ahri-vtn certs` are owned by root, so repeat the `chown`/`chmod` lines after issuing or renewing
+certificates (section 14.7). Section 13.8 covers installing the operator and VEN certificates.
+
+### 14.5 Configuration
+
+```bash
+sudo install -d -o root -g ahri-vtn -m 0750 /etc/ahri-vtn
+sudo install -o root -g ahri-vtn -m 0640 /opt/ahri-vtn/config.example.toml /etc/ahri-vtn/config.toml
+sudo /opt/ahri-vtn/.venv/bin/ahri-vtn hash-password          # paste into [ui] basic_auth_password_hash
+sudoedit /etc/ahri-vtn/config.toml
+```
+
+`sudoedit` keeps the file's owner and mode; an editor run as root may leave a backup such as
+`config.toml~` behind; delete it. Relative paths in the configuration are resolved from the
+unit's working directory, `/opt/ahri-vtn`. Settings that differ from a workstation run:
+
+- `db_url = "sqlite:////opt/ahri-vtn/data/ahri_vtn.sqlite"`: **required**. The example's
+  relative `sqlite:///ahri_vtn.sqlite` points into the read-only checkout (four slashes = absolute
+  path).
+- `port = 443`: the unit grants the capability; there is no need for 8443.
+- `[ui] host`: `127.0.0.1` (default) if operators reach the UI through an SSH tunnel or similar port
+  forward; the host's own address if they connect directly. Either way, firewall 9443 to the
+  operator network.
+- `certs/...` paths stay as in the example; they resolve to `/opt/ahri-vtn/certs`. That includes
+  `[tls] crl_files` and `[ui] crl_files` (section 13.9).
+
+The tool rejects unknown keys, so a typo such as `gclient_ca_file` stops the start with
+`Extra inputs are not permitted` instead of silently dropping the setting.
+
+Secrets that are referenced by name in the configuration (`key_passphrase_env`,
+`api_tokens_env`, `db_password_env`) go into `/etc/ahri-vtn/env` as `NAME=value` lines:
+
+```bash
+sudo install -o root -g root -m 0600 /dev/null /etc/ahri-vtn/env
+sudoedit /etc/ahri-vtn/env
+```
+
+### 14.6 Check and start
+
+Run the self-check as the service user first. It reads the configuration and every certificate
+and key exactly as the service will, so permission problems show up here with a clear message:
+
+```bash
+cd /opt/ahri-vtn
+sudo -u ahri-vtn .venv/bin/ahri-vtn tls-selfcheck --config /etc/ahri-vtn/config.toml
+```
+
+Both suites must say `OK`. Then install and start the unit:
+
+```bash
+sudo cp /opt/ahri-vtn/deploy/ahri-vtn.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ahri-vtn
+systemctl status ahri-vtn
+journalctl -u ahri-vtn -f          # the listening URLs, VTN certificates and fingerprints
+```
+
+To change unit settings (another install directory, an extra `ReadWritePaths`), use
+`sudo systemctl edit ahri-vtn`, which writes an override file that survives updates of the unit,
+instead of editing the copy in `/etc/systemd/system`.
+
+### 14.7 Operation
+
+- **After a configuration change:** `sudo systemctl restart ahri-vtn`. The trust bundle, the
+  certificates and `config.toml` are read only at start-up.
+- **Failed starts:** a configuration, TLS or database error exits with status 2, and the unit
+  does not retry it (`RestartPreventExitStatus=2`); other failures are retried at most five times in
+  five minutes. Read the reason with `journalctl -u ahri-vtn -n 50`, fix it, then
+  `sudo systemctl reset-failed ahri-vtn && sudo systemctl start ahri-vtn`.
+- **Upgrading:**
+  ```bash
+  sudo -i
+  umask 022
+  cd /opt/ahri-vtn && git pull && git submodule update --init
+  .venv/bin/pip install -e ./openleadr-python -e .
+  exit
+  # the chmod safety net from 14.3, then:
+  sudo systemctl restart ahri-vtn
+  ```
+- **Renewing the VTN certificates** (`certs show` warns 30 days ahead):
+  `sudo .venv/bin/ahri-vtn certs vtn --san <name> ...`, then the `chown`/`chmod` lines from 14.4,
+  then restart. The CA is unchanged, so units need nothing new.
+- **Revoking a certificate:** `sudo .venv/bin/ahri-vtn certs revoke --name <name>`; effective within
+  seconds, no restart (section 13.9). Re-sign the CRLs once a year with `certs crl`.
+- **Backup:** stop the service and copy `/opt/ahri-vtn/data/`, `/opt/ahri-vtn/certs/` and
+  `/etc/ahri-vtn/`.
+- **Moving data from a manual run:** stop both, copy the old SQLite file to
+  `/opt/ahri-vtn/data/ahri_vtn.sqlite`, `sudo chown ahri-vtn:ahri-vtn` it, and keep the
+  certificates that VENs were pinned with (copy the old `certs/` instead of running `quickstart`
+  again), otherwise every unit needs a new CA and new pins.
+
+### 14.8 Troubleshooting the service
+
+| Symptom (`systemctl status` / `journalctl -u ahri-vtn`) | Cause and fix |
+|---|---|
+| `status=200/CHDIR` | The service user cannot enter `/opt/ahri-vtn`: restrictive umask at install time. Run the chmod safety net from 14.3. |
+| `status=203/EXEC` | It cannot execute `.venv/bin/ahri-vtn` or the interpreter it links to: the same chmod, and check the venv was not built from a Python under `/home` (14.3). |
+| `Invalid configuration: ...: Extra inputs are not permitted` | A misspelt key in `config.toml`; the message names it. |
+| `Permission denied: '/etc/ahri-vtn/config.toml'` or a certificate / key path | Ownership or mode differs from 14.1; check with `namei -l <path>`. |
+| `unable to open database file` or `readonly database` | `db_url` does not point into `/opt/ahri-vtn/data`, or that directory is not owned by `ahri-vtn` (14.5). |
+| `TLS setup failed: [tls] crl_files: ...` | A listed CRL is missing (`certs crl` creates it), not from a CA in the trust store, or its signature does not verify (section 13.9). |
+| `Start request repeated too quickly` | Five failures in five minutes; fix the cause shown earlier in the journal, then `systemctl reset-failed ahri-vtn`. |
+| Service active but unreachable | Check in order: `ss -tlnp` shows the expected address and port (`[ui] host` is not `127.0.0.1` if you connect directly); the host firewall (`ufw status`) and any cloud security group allow 443 / 9443 from your address; the URL uses a name from the certificate's SANs. |
+
+## 15. Certificate administration in the UI
+
+### 15.1 How it works
+
+The **Certificates** page of the UI lists every certificate the lab PKI has issued, with its
+status (valid, expiring, expired, revoked), the VEN it is pinned to, and downloads of the public
+files. That part is always there, for every operator.
+
+Signing a CSR, issuing a certificate with a generated key, revoking, and re-signing the CRLs are
+done by a separate process, the **certificate agent** (`ahri-vtn ca-agent`, unit
+`deploy/ahri-vtn-ca.service`). It runs as its own user, owns the lab PKI directory and the CA
+keys, has no network access, and listens on a local socket that only the VTN (and root) may use.
+The VTN never reads a CA key; it asks the agent, and the agent applies its own rules and keeps its
+own audit log.
+
+The agent is **normally off**. While it is not running, the page has no forms or buttons that
+change anything, the corresponding UI and API routes answer 404, and nothing on the host can sign.
+Start it for an administration session; by default it stops by itself after four hours.
+
+Only **administrators** see and use the actions: operator certificates whose fingerprints are
+listed in `[ui] admin_fingerprints`, and scripts presenting a token from `[ui] admin_tokens_env`.
+A password login is never an administrator.
+
+| | Agent off | Agent running |
+|---|---|---|
+| Any operator | Inventory, CRL status, downloads | The same, plus a note that administration is on |
+| Administrator | The same | Sign CSR, issue with generated key, revoke, release hold, re-sign CRLs, recent actions |
+
+### 15.2 Installing the agent
+
+On a service installation (section 14), as an administrator:
+
+```bash
+# A user for the agent, in the service's group (the VTN connects to the agent through that group)
+sudo useradd --system --gid ahri-vtn --home-dir /opt/ahri-vtn --no-create-home \
+             --shell /usr/sbin/nologin ahri-vtn-ca
+
+# The agent owns the PKI directory from now on; modes stay as in 14.1
+sudo chown -R ahri-vtn-ca:ahri-vtn /opt/ahri-vtn/certs
+sudo chmod 0750 /opt/ahri-vtn/certs
+
+sudo cp /opt/ahri-vtn/deploy/ahri-vtn-ca.service /etc/systemd/system/
+sudo systemctl daemon-reload                 # do not `enable` it (normally off)
+```
+
+Choose the administrators. The first administrator certificate has to come from the command line;
+use one per person:
+
+```bash
+cd /opt/ahri-vtn
+sudo -u ahri-vtn-ca .venv/bin/ahri-vtn certs operator --name jane     # prints the fingerprint and the import password
+```
+
+Install the `.p12` in that person's browser (section 13.8.1) and delete it from the host. Then, in
+`/etc/ahri-vtn/config.toml`:
+
+```toml
+[ui]
+admin_fingerprints = ["4A:91:..."]           # the fingerprint printed above; one entry per administrator
+
+[ca]
+agent_socket = "/run/ahri-vtn-ca/agent.sock"
+# certs_dir = "certs"                        # default; resolves to /opt/ahri-vtn/certs
+```
+
+and restart the VTN once: `sudo systemctl restart ahri-vtn`. From now on run `ahri-vtn certs` as
+the agent's user (`sudo -u ahri-vtn-ca .venv/bin/ahri-vtn certs ...`) so that every file in the
+directory keeps one owner; the command line and the agent share the inventory and take turns
+through a lock file.
+
+### 15.3 Switching it on and off
+
+```bash
+sudo systemctl start ahri-vtn-ca        # on: the actions appear within seconds, no VTN restart
+sudo systemctl stop ahri-vtn-ca         # off
+systemctl status ahri-vtn-ca            # running, and since when
+```
+
+The page shows whether administration is on and, in the default configuration, until when. After
+four hours the agent stops by itself (exit status 0, so systemd does not restart it). The VTN log
+records each transition ("certificate agent reachable" / "no longer reachable").
+
+**Continuous operation.** An installation that wants administration always available (for
+example a production deployment with dedicated administrators) removes the time limit and starts
+the agent at boot:
+
+```bash
+sudo systemctl edit ahri-vtn-ca
+#   [Service]
+#   Environment=AHRI_VTN_CA_MAX_RUNTIME=infinity
+#   Restart=on-failure
+sudo systemctl enable --now ahri-vtn-ca
+```
+
+The page then says "continuous". Other session lengths work the same way (`90m`, `8h`).
+
+### 15.4 Using the Certificates page
+
+- **Downloads.** `lab-ca.crt`, the VTN certificates, `ven-trust.pem`, both CRLs, and a **vendor
+  bundle** (zip with `lab-ca.crt`, the VTN certificates and a README with the VTN URL and
+  fingerprints) to send to a vendor before testing. Private keys are never offered.
+- **Sign a CSR.** Paste the request or choose the file, pick VEN or operator, check the name and
+  validity, then **Check the request**. The next page shows what will be signed (subject, key,
+  requested extensions that will be ignored); **Sign** issues the certificate. The result page
+  offers the `.crt` and `lab-ca.crt` for download and, for a VEN, pins the fingerprint to an
+  existing VEN or adds a new VEN with it.
+- **Issue with a generated key.** For units or operators that cannot make their own key. The
+  result page shows an import password **once** and a download link for the `.p12` that works
+  **once**, for ten minutes, for the administrator who issued it. The private key is not stored
+  anywhere; if the download is lost, revoke the certificate and issue another. This is also the
+  easiest way to give an operator a login certificate: issue it, download it in your own browser,
+  and pass the file and the password on separately.
+- **Revoke.** In the certificate's row, or on the VEN's page: choose a reason and type the
+  certificate's name to confirm. The VTN refuses the certificate within seconds (section 13.9).
+  A certificate on hold (`certificate-hold`) can be released again from its row; other
+  revocations are final in the UI.
+- **Re-sign both CRLs** sets a new next-update date a year ahead. The dashboard warns when a CRL
+  or an issued certificate comes within `expiry_warning_days` of its date.
+- **Recent certificate actions** (administrators) lists who did what from which address.
+- On a **VEN page**, the certificate panel shows the lab PKI status of the pinned certificate, and
+  administrators get *Issue a replacement certificate* and *Revoke this certificate*.
+
+### 15.5 What the agent allows
+
+The agent decides for itself, whatever the VTN sends:
+
+- only VEN and operator certificates (never a CA or a server certificate), at most 825 days,
+  RSA of at least 2048 bits or ECC P-256 / P-384, the tool's own extensions;
+- no replacement of an existing certificate name (revoke first, then issue under a new name);
+- at most 20 issuances and 50 revocations per hour (successful ones count);
+- releasing a revocation only for certificates on hold;
+- only processes running as root, as the agent's user, or with the agent's group as their primary
+  group (the VTN service) may connect (checked with `SO_PEERCRED`).
+
+`--max-days`, `--issue-per-hour`, `--revoke-per-hour`, `--no-operator-issuance` (VEN certificates
+only) and `--no-generated-keys` (CSRs only) tighten this; add them to `ExecStart` with
+`systemctl edit ahri-vtn-ca`. The UI also refuses to revoke the last valid administrator
+certificate (the command line can).
+
+Every request, accepted or refused, is appended to `certs/ca-audit.jsonl` by the agent; the VTN can
+read but not change it. The VTN keeps its own list (who, from where) in the database, shown as
+*Recent certificate actions*.
+
+What remains on the command line: creating or replacing the CAs, VTN server certificates
+(`certs vtn`, which needs a restart), and the VEN trust bundle (`certs bundle add`, also a restart).
+
+Residual risk: while the agent runs, someone who has taken over the VTN process could request
+certificates within these limits. They could not obtain the CA keys, every issuance is listed in
+the inventory and the audit log, and stopping the agent ends the possibility.
+
+### 15.6 Workstation use
+
+Without systemd, run the agent next to the VTN with a socket in the working directory:
+
+```bash
+ahri-vtn ca-agent --dir certs --socket ./ca.sock --max-runtime 1h &
+```
+
+and set `[ca] agent_socket = "ca.sock"` and `[ui] admin_fingerprints` in `config.toml`.
+
+### 15.7 Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| The page says administration is off although the agent runs | `[ca] agent_socket` does not match the socket path, or the VTN was not restarted after setting it. `journalctl -u ahri-vtn` shows "certificate agent reachable" when it works. |
+| "only administrators can use it" | Your certificate's fingerprint is not in `[ui] admin_fingerprints` (password logins never are). The fingerprint is shown on the Certificates page and by `ahri-vtn certs fingerprint`. |
+| `ca-agent: ... holds no lab CA` in `journalctl -u ahri-vtn-ca` | The agent's `--dir` has no `lab-ca.key`, or the agent user cannot read it (15.2 ownership). |
+| Agent log: "refused connection from pid ... uid ..." | A process other than the VTN service tried the socket. Expected for other users; for the VTN, check that its unit runs with `Group=ahri-vtn`. |
+| "rate limit" | The hourly quota is used; wait, or raise it with `--issue-per-hour`. |
+| `warning: could not append to .../ca-audit.jsonl` from the CLI | The command line ran as root after the agent took over the directory; run it as `ahri-vtn-ca` (15.2). |

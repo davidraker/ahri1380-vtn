@@ -417,6 +417,22 @@ class TestStep(Base):
     run: Mapped["TestRun"] = relationship(back_populates="steps")
 
 
+class CaAction(Base):
+    """Certificate administration done through the UI or API (the agent keeps its own audit log)."""
+    __tablename__ = "ca_actions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    principal: Mapped[str] = mapped_column(String(128))
+    remote: Mapped[Optional[str]] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(32))            # sign | issue | revoke | unrevoke | crl | download
+    kind: Mapped[Optional[str]] = mapped_column(String(16))
+    name: Mapped[Optional[str]] = mapped_column(String(128))
+    serial: Mapped[Optional[str]] = mapped_column(String(64))
+    fingerprint: Mapped[Optional[str]] = mapped_column(String(32))
+    result: Mapped[str] = mapped_column(String(16))            # ok | refused | error
+    detail: Mapped[Optional[str]] = mapped_column(Text)
+
+
 class Finding(Base):
     __tablename__ = "findings"
     id: Mapped[int] = mapped_column(primary_key=True)

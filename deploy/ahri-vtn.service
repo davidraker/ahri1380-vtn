@@ -1,22 +1,40 @@
 # systemd unit for the AHRI 1380 VTN test tool.
-#   install:  sudo cp deploy/ahri-vtn.service /etc/systemd/system/ && sudo systemctl enable --now ahri-vtn
-# The service runs as an unprivileged user and binds port 443 through CAP_NET_BIND_SERVICE.
+#
+# Expects (user guide section 14, "Running as a systemd service"):
+#   - a system user and group `ahri-vtn` without login shell or sudo rights
+#   - the repository and its virtualenv in /opt/ahri-vtn, owned by root, world-readable
+#   - /opt/ahri-vtn/data owned by ahri-vtn (the only writable path; put the SQLite file here:
+#     db_url = "sqlite:////opt/ahri-vtn/data/ahri_vtn.sqlite")
+#   - /opt/ahri-vtn/certs root:ahri-vtn 0750, VTN keys root:ahri-vtn 0640, CA keys root-only
+#   - /etc/ahri-vtn root:ahri-vtn 0750, config.toml root:ahri-vtn 0640, env root:root 0600
+# Install:
+#   sudo cp deploy/ahri-vtn.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ahri-vtn
+# Local changes (other paths, ports): `sudo systemctl edit ahri-vtn`, not this file.
+#
+# The service runs unprivileged and binds port 443 through CAP_NET_BIND_SERVICE.
 [Unit]
 Description=AHRI 1380 OpenADR 2.0b VTN test tool
 After=network-online.target
 Wants=network-online.target
+# Give up after 5 failed starts in 5 minutes instead of retrying forever
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=ahri-vtn
 Group=ahri-vtn
 WorkingDirectory=/opt/ahri-vtn
-# Passphrases, API tokens and the database password come from the environment, never from config.toml:
+# Passphrases, API tokens and the database password come from the environment, never from config.toml.
+# systemd reads this file as root, so it stays root:root 0600:
 EnvironmentFile=-/etc/ahri-vtn/env
 ExecStartPre=/opt/ahri-vtn/.venv/bin/ahri-vtn tls-selfcheck --config /etc/ahri-vtn/config.toml
 ExecStart=/opt/ahri-vtn/.venv/bin/ahri-vtn run --config /etc/ahri-vtn/config.toml
 Restart=on-failure
 RestartSec=5
+# Exit status 2 = invalid configuration or TLS setup: retrying cannot fix it, wait for the operator
+RestartPreventExitStatus=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true

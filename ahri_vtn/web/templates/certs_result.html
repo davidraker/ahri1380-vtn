@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Certificate issued{% endblock %}
+{% block content %}
+<h1>{{ 'Certificate issued' if generated else 'Request signed' }}: {{ result.kind }}-{{ result.name }}</h1>
+<table class="kv">
+  <tr><th>Subject</th><td>{{ result.subject }}</td></tr>
+  <tr><th>Serial</th><td><code>{{ result.serial }}</code></td></tr>
+  <tr><th>OpenADR fingerprint</th><td><code>{{ result.fingerprint }}</code></td></tr>
+  <tr><th>Expires</th><td>{{ result.not_after|ts('%Y-%m-%d') }}</td></tr>
+  {% if result.ignored_extensions %}<tr><th>Ignored extensions</th><td>{{ result.ignored_extensions|join(', ') }}</td></tr>{% endif %}
+</table>
+
+{% if generated %}
+<div class="prompt">
+  <h2>Download the key bundle now</h2>
+  <p>Import password: <code class="big">{{ result.p12_password }}</code></p>
+  <p><a class="btn primary" href="/ui/certs/download/{{ result.download_token }}">Download {{ result.kind }}-{{ result.name }}.p12</a></p>
+  <p class="small">The link works once and for {{ ttl_minutes }} minutes, for you only. The private key is not stored anywhere on the VTN; if the
+  download is lost, revoke this certificate and issue a new one. Keep the password separate from the file.</p>
+</div>
+{% else %}
+<p><a class="btn primary" href="/ui/certs/files/{{ result.file }}">Download {{ result.file }}</a>
+   <a class="btn" href="/ui/certs/files/lab-ca.crt">lab-ca.crt</a>
+   <span class="muted small">Send both to the {{ 'vendor' if result.kind == 'ven' else 'operator' }}; they are public. The private key stays where the request was made.</span></p>
+{% endif %}
+
+{% if result.kind == 'ven' %}
+<h2>Use it for a VEN</h2>
+<section class="two">
+  <form method="post" action="/ui/certs/pin" class="stack">{{ csrf_field }}
+    <input type="hidden" name="fingerprint" value="{{ result.fingerprint }}">
+    <label>Pin to an existing VEN <select name="ven_pk">{% for v in vens %}<option value="{{ v.id }}" {{ 'selected' if v.id == ven_pk }}>{{ v.ven_name }}{% if v.fingerprint %} (replaces {{ v.fingerprint }}){% endif %}</option>{% endfor %}</select></label>
+    <div><button class="btn">Pin</button></div>
+  </form>
+  <form method="post" action="/ui/vens" class="stack">{{ csrf_field }}
+    <input type="hidden" name="fingerprint" value="{{ result.fingerprint }}">
+    <label>Or add a new VEN with this certificate <input name="ven_name" value="{{ result.name }}" required></label>
+    <div><button class="btn">Add VEN</button></div>
+  </form>
+</section>
+{% else %}
+<p class="small muted">To make this operator an administrator, add the fingerprint to <code>[ui] admin_fingerprints</code> and restart the VTN.</p>
+{% endif %}
+<p><a href="/ui/certs">Back to certificates</a></p>
+{% endblock %}

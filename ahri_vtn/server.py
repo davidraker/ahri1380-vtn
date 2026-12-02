@@ -21,6 +21,7 @@ from .groups import GroupManager
 from .handlers import EventManager, MessageLogger, RegistrationHandler, ReportHandler
 from .handlers.messages import current_tls
 from .queries import Queries
+from .revocation import RevocationError, RevocationList
 from .util import fire_and_forget
 from .web.auth import make_rate_limit_middleware
 
@@ -55,6 +56,14 @@ class AhriVtn:
             logger.warning(warning)
         if self.tls_report is None:
             logger.warning(INSECURE_BANNER)
+        # --- revocation: checked per request on both listeners (see revocation.py for why not in OpenSSL)
+        try:
+            self.revocation = RevocationList(config.tls.crl_files if config.tls.mode == "mutual" else [],
+                                             config.tls.client_ca_file, "[tls]")
+            self.ui_revocation = RevocationList(config.ui.crl_files, config.ui.operator_ca_file, "[ui]")
+        except (RevocationError, OSError) as err:
+            raise tlsmod.TlsSetupError(str(err)) from None
+        self._revoked_noted: set[str] = set()
 
         sig = config.signatures
         signing = dict(cert=sig.cert, key=sig.key, passphrase=sig.key_passphrase()) if sig.mode != "none" and sig.cert else {}
@@ -70,6 +79,7 @@ class AhriVtn:
         self.server.app._client_max_size = config.limits.max_message_body_bytes
         self.server.app.middlewares.append(make_rate_limit_middleware(config.limits.requests_per_minute_per_ip))
         self.server.app.middlewares.append(_tls_evidence_middleware)
+        self.server.app.middlewares.append(_make_revocation_middleware(self))
 
         self.server.add_handler("on_create_party_registration", self.registry.on_create_party_registration)
         self.server.add_handler("on_query_registration", self.registry.on_query_registration)
@@ -80,6 +90,9 @@ class AhriVtn:
         self.server.add_handler("on_canceled_report", self.reports.on_canceled_report)
         self.server.add_handler("on_create_opt", self.events.on_create_opt)
         self.server.add_handler("on_cancel_opt", self.events.on_cancel_opt)
+
+        from .certadmin import CertificateAdmin   # noqa: E402
+        self.certadmin = CertificateAdmin(self)
 
         self.conformance = None
         self._housekeeping_task: Optional[asyncio.Task] = None
@@ -135,6 +148,13 @@ class AhriVtn:
         if self.web_app is not None:
             logger.info(f"Operator UI on {self.ui_url} (client certificates {self.config.ui.client_cert}, "
                         f"password login {'on' if self.config.ui.password_auth else 'off'})")
+        for label, rl in (("VEN", self.revocation), ("operator", self.ui_revocation)):
+            for crl in rl.crls:
+                logger.info(f"{label} certificate revocation: {crl.path} ({crl.issuer}), {crl.entries} revoked, "
+                            f"next update {crl.next_update:%Y-%m-%d}" + (" (STALE, still enforced)" if crl.stale else ""))
+        if self.config.tls.mode == "mutual" and not self.revocation.enabled:
+            logger.warning("[tls] crl_files is empty: revoked VEN certificates are not refused "
+                           "(create lab-ca.crl with `ahri-vtn certs crl` and list it)")
 
     async def stop(self):
         if self._housekeeping_task:
@@ -175,6 +195,29 @@ class AhriVtn:
         finally:
             loop.run_until_complete(self.stop())
             loop.close()
+
+
+def _make_revocation_middleware(vtn: "AhriVtn"):
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        tls = current_tls.get()
+        revoked = vtn.revocation.check(tls.peer_der if tls else None)
+        if revoked is None:
+            return await handler(request)
+        fp = tls.fingerprint
+        logger.warning(f"Revoked VEN certificate refused: {tls.peer.subject} serial {revoked.serial} "
+                       f"(reason {revoked.reason or 'unspecified'}, {revoked.crl_file}) fingerprint {fp} "
+                       f"from {request.remote}")
+        if fp not in vtn._revoked_noted:
+            vtn._revoked_noted.add(fp)
+            vtn.bus.publish("certificate.revoked", fingerprint=fp, serial=revoked.serial, remote=request.remote)
+            try:
+                await vtn.db.run(vtn.registry.note_revoked_certificate, fp, tls.peer.subject, revoked.as_dict(),
+                                 request.remote)
+            except Exception as err:   # noqa: BLE001  (the refusal must not depend on the database)
+                logger.error(f"Could not record the revoked-certificate finding: {err}")
+        return web.Response(status=403, text=f"Client certificate revoked (serial {revoked.serial})")
+    return middleware
 
 
 @web.middleware

@@ -3,7 +3,8 @@ Operator authentication and request hardening for the UI/API listener.
 
 Every request must be authenticated: an operator client certificate (always accepted, required
 when `ui.client_cert = "required"`), HTTP Basic credentials checked against a PBKDF2 hash, or a
-Bearer token from the environment. State-changing requests additionally need a CSRF token (UI
+Bearer token from the environment. A revoked operator certificate (`[ui] crl_files`) is refused
+outright, whatever other credentials come with it. State-changing requests additionally need a CSRF token (UI
 forms) or a Bearer token / same-origin JSON request (API), and a same-origin Origin header.
 Security headers and a per-address rate limit are applied to every response.
 """
@@ -25,6 +26,7 @@ from aiohttp import web
 from markupsafe import Markup
 
 from ..config import Config
+from ..revocation import RevocationList
 from ..tls import evidence_from_transport
 
 logger = logging.getLogger("ahri_vtn.auth")
@@ -76,6 +78,7 @@ def _constant_time_in(value: str, candidates: list[str]) -> bool:
 class Principal:
     kind: str           # certificate | password | token
     name: str
+    admin: bool = False  # certificate administration: [ui] admin_fingerprints / admin tokens only
 
     def __str__(self):
         return f"{self.kind}:{self.name}"
@@ -130,9 +133,10 @@ class RateLimiter:
 
 
 class Authenticator:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, revocation: Optional[RevocationList] = None):
         self.config = config
         self.ui = config.ui
+        self.revocation = revocation
         self.secret = secrets.token_bytes(32)      # per process: CSRF tokens and flash signatures
         self.throttle = Throttle(config.limits.auth_failures_per_minute)
         self.allowed_operator_fingerprints = list(self.ui.operator_fingerprints)   # normalised by UiConfig
@@ -156,7 +160,7 @@ class Authenticator:
             return None
         cn = next((part[3:] for part in evidence.peer.subject.split(",") if part.startswith("CN=")),
                   evidence.peer.subject)
-        return Principal("certificate", cn)
+        return Principal("certificate", cn, admin=evidence.peer.fingerprint in self.ui.admin_fingerprints)
 
     async def password_principal(self, request: web.Request) -> Optional[Principal]:
         if not self.ui.password_auth:
@@ -189,8 +193,12 @@ class Authenticator:
         header = request.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return None
+        presented = header[7:].strip()
+        admin_tokens = self.ui.admin_tokens()
+        if admin_tokens and _constant_time_in(presented, admin_tokens):
+            return Principal("token", "admin", admin=True)
         tokens = self.ui.api_tokens()
-        if tokens and _constant_time_in(header[7:].strip(), tokens):
+        if tokens and _constant_time_in(presented, tokens):
             return Principal("token", "api")
         return None
 
@@ -264,6 +272,15 @@ def make_auth_middleware(auth: Authenticator):
             logger.warning(f"Too many authentication failures from {remote}")
             return web.Response(status=429, text="Too many authentication failures; wait a minute",
                                 headers={"Retry-After": "60"})
+        if auth.revocation is not None and auth.revocation.enabled:
+            evidence = evidence_from_transport(request.transport)
+            revoked = auth.revocation.check(evidence.peer_der)
+            if revoked is not None:
+                auth.throttle.record(remote)
+                logger.warning(f"Revoked operator certificate refused: {evidence.peer.subject} serial {revoked.serial} "
+                               f"(reason {revoked.reason or 'unspecified'}) from {remote}")
+                return web.Response(status=403, text="Your client certificate has been revoked. Remove it from the "
+                                                     "browser's certificate store (or choose another one) and reload.")
         principal = await auth.authenticate(request)
         if principal is None:
             auth.throttle.record(remote)

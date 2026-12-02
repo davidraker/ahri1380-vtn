@@ -17,6 +17,7 @@
     <a href="/ui/runs" class="{{ 'active' if path.startswith('/ui/runs') }}">Test runs</a>
     <a href="/ui/findings" class="{{ 'active' if path.startswith('/ui/findings') }}">Findings</a>
     <a href="/ui/messages" class="{{ 'active' if path.startswith('/ui/messages') }}">Messages</a>
+    <a href="/ui/certs" class="{{ 'active' if path.startswith('/ui/certs') }}">Certificates</a>
   </nav>
   {% if principal %}<span class="muted small who" title="logged in as">{{ principal.name }} <span class="tag muted">{{ principal.kind }}</span></span>{% endif %}
   <span class="live" id="live-indicator" title="Live updates">&#9679;</span>

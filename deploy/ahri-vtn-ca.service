@@ -1,0 +1,59 @@
+# systemd unit for the AHRI 1380 VTN certificate agent (`ahri-vtn ca-agent`).
+#
+# The agent holds the lab CA keys and signs, issues and revokes on behalf of the operator UI; the
+# VTN itself never reads a CA key. It is NORMALLY OFF:
+#   on:   sudo systemctl start ahri-vtn-ca      (the UI's Certificates page gains its actions)
+#   off:  sudo systemctl stop ahri-vtn-ca       (or automatically after AHRI_VTN_CA_MAX_RUNTIME)
+# No VTN restart either way. See user guide section 15.
+#
+# Expects (user guide 15.2): system user `ahri-vtn-ca` with primary group `ahri-vtn`, owning
+# /opt/ahri-vtn/certs (0750) and the CA keys (0600); `[ca] agent_socket` in the VTN configuration
+# pointing at the socket below.
+# Install:
+#   sudo cp deploy/ahri-vtn-ca.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   (do not `enable` it unless you want continuous operation, see below)
+#
+# Continuous operation (CA administration always available, e.g. a production installation):
+#   sudo systemctl edit ahri-vtn-ca
+#     [Service]
+#     Environment=AHRI_VTN_CA_MAX_RUNTIME=infinity
+#     Restart=on-failure
+#   sudo systemctl enable --now ahri-vtn-ca
+[Unit]
+Description=AHRI 1380 VTN certificate agent (signs and revokes for the operator UI)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=ahri-vtn-ca
+Group=ahri-vtn
+WorkingDirectory=/opt/ahri-vtn
+# Default session length; the agent stops itself when it has passed (exit status 0, no restart)
+Environment=AHRI_VTN_CA_MAX_RUNTIME=4h
+ExecStart=/opt/ahri-vtn/.venv/bin/ahri-vtn ca-agent --dir /opt/ahri-vtn/certs \
+          --socket /run/ahri-vtn-ca/agent.sock --max-runtime ${AHRI_VTN_CA_MAX_RUNTIME}
+Restart=no
+# The socket directory: group ahri-vtn may enter it (the VTN connects; the agent checks SO_PEERCRED)
+RuntimeDirectory=ahri-vtn-ca
+RuntimeDirectoryMode=0750
+# Hardening: no network at all, the PKI directory is the only writable path
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ahri-vtn/certs
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

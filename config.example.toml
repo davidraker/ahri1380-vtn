@@ -73,6 +73,10 @@ ecc_key  = "certs/vtn-ecc.key"
 # Trust bundle for VEN client certificates: the lab CA, vendor or OpenADR Alliance CAs, and pinned
 # self-signed device certificates (ahri-vtn certs bundle add <pem>)
 client_ca_file = "certs/ven-trust.pem"
+# Certificate revocation lists, checked on every request; changes are picked up within seconds.
+# Each CRL must be signed by a CA in client_ca_file. lab-ca.crl is maintained by
+# `ahri-vtn certs revoke` / `certs crl`; a vendor CA's CRL can be listed as well.
+crl_files = ["certs/lab-ca.crl"]
 min_version = "1.2"                   # 1.2 | 1.3 (1.3 disables the two 2.0b default suites)
 # "openadr-default" = the two 2.0b suites first, then modern AEAD suites; or any OpenSSL cipher string
 ciphers = "openadr-default"
@@ -107,6 +111,7 @@ port = 9443
 # required: no connection without an operator certificate; the password becomes a second factor
 client_cert = "optional"
 operator_ca_file = "certs/operator-ca.crt"
+crl_files = ["certs/operator-ca.crl"]     # revoked operator certificates (`ahri-vtn certs revoke --kind operator`)
 # OpenADR-style fingerprints of the operator certificates allowed in; empty = any from the operator CA
 operator_fingerprints = []
 password_auth = true                  # must be true when client_cert = "optional"
@@ -114,6 +119,19 @@ basic_auth_user = "lab"
 basic_auth_password_hash = "pbkdf2_sha256$600000$REPLACE$WITH_OUTPUT_OF_ahri-vtn_hash-password"
 # api_tokens_env = "AHRI_VTN_API_TOKENS"   # comma-separated Bearer tokens for scripts (ahri-vtn gen-token)
 max_sse_clients = 20
+# Certificate administration in the UI (sign / issue / revoke, user guide section 15): only operator
+# certificates listed here, plus Bearer tokens from the variable named below. Empty = nobody.
+admin_fingerprints = []
+# admin_tokens_env = "AHRI_VTN_ADMIN_TOKENS"
+
+# ------------------------------------------------------------------------------------------
+# Certificate agent (`ahri-vtn ca-agent`, deploy/ahri-vtn-ca.service). The Certificates page is
+# always available read-only; its actions exist only while the agent runs.
+# ------------------------------------------------------------------------------------------
+[ca]
+certs_dir = "certs"                   # the lab PKI directory (read-only for the VTN)
+# agent_socket = "/run/ahri-vtn-ca/agent.sock"   # unset: no CA administration in the UI
+# download_ttl_seconds = 600          # one-time .p12 downloads of generated keys
 
 [limits]
 max_vens_auto_accept = 50

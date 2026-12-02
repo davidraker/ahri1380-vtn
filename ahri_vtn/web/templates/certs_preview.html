@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Sign a CSR{% endblock %}
+{% block content %}
+<h1>Sign this request?</h1>
+<table class="kv">
+  <tr><th>Subject requested</th><td>{{ summary.subject or '(empty: CN will be the name below)' }}</td></tr>
+  <tr><th>Key</th><td>{{ summary.key }}</td></tr>
+  <tr><th>Signature</th><td><span class="tag ok">verifies</span> the request was signed with the key it carries</td></tr>
+  <tr><th>Requested extensions</th><td>{% if summary.ignored_extensions %}<span class="tag warn">ignored</span> {{ summary.ignored_extensions|join(', ') }}{% else %}none{% endif %}
+    <div class="muted small">The certificate always gets client authentication only and no CA rights.</div></td></tr>
+</table>
+<form method="post" action="/ui/certs/sign" class="stack">{{ csrf_field }}
+  <input type="hidden" name="csr_pem" value="{{ summary.pem }}">
+  {% if ven_pk %}<input type="hidden" name="ven_pk" value="{{ ven_pk }}">{% endif %}
+  <div class="params">
+    <label>Kind <select name="kind"><option value="ven" {{ 'selected' if kind == 'ven' }}>VEN (lab CA)</option><option value="operator" {{ 'selected' if kind == 'operator' }}>operator (operator CA)</option></select></label>
+    <label>Name (file {{ kind }}-&lt;name&gt;.crt) <input name="name" value="{{ name }}" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}"></label>
+    <label>Validity (days) <input name="days" type="number" min="1" value="{{ days }}"></label>
+  </div>
+  <div><button class="btn primary">Sign</button> <a class="btn" href="/ui/certs">Cancel</a></div>
+</form>
+{% endblock %}
